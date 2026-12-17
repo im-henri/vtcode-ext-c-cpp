@@ -713,6 +713,22 @@ pub struct Ref {
     pub start: u32,
     pub end: u32,
     pub decl: bool,
+    /// Assigned, incremented or decremented here.
+    pub write: bool,
+}
+
+/// Whether token `i` is assigned, incremented or decremented.
+pub fn is_write_tok(doc: &Doc, i: usize) -> bool {
+    let next = doc.toks.get(i + 1).map_or("", |t| t.text(&doc.text));
+    let prev = if i > 0 {
+        doc.toks[i - 1].text(&doc.text)
+    } else {
+        ""
+    };
+    matches!(
+        next,
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>=" | "++" | "--"
+    ) || matches!(prev, "++" | "--")
 }
 
 /// Every occurrence of the symbols `syms` (by key).
@@ -767,7 +783,8 @@ pub fn find_references(
     docs.sort_by_key(|&d| (d != origin, d));
     let mut out = Vec::new();
     let mut partial = false;
-    for did in docs {
+    let mut resolved = 0u32;
+    'docs: for did in docs {
         if s.ix.budget.get() > PARSE_BUDGET || crate::low_fuel() {
             partial = true;
             break;
@@ -801,6 +818,12 @@ pub fn find_references(
                 if let Some(hit) = shared.and_then(|sc| by_scope.get(&sc)) {
                     *hit
                 } else {
+                    // One file can hold thousands of uses of a common name.
+                    resolved += 1;
+                    if resolved.is_multiple_of(32) && crate::low_fuel() {
+                        partial = true;
+                        break 'docs;
+                    }
                     let found = s.resolve(r, did, &doc, *t);
                     let hit = found.iter().any(|d| {
                         keys.contains(&key_of(d))
@@ -819,6 +842,7 @@ pub fn find_references(
                     start: t.start,
                     end: t.end,
                     decl: is_decl,
+                    write: !is_decl && is_write_tok(&doc, ti),
                 });
             }
         }
@@ -844,6 +868,7 @@ pub fn find_references(
                             start: t.start,
                             end: t.end,
                             decl: is_decl,
+                            write: false,
                         });
                     }
                 }
@@ -1481,6 +1506,9 @@ fn incoming_calls(s: &Server, params: &Value) -> Option<Value> {
     let (refs, _) = find_references(s, &r, d.id, std::slice::from_ref(&d), false);
     let mut by_caller: Vec<(D, Vec<Value>)> = Vec::new();
     for group in refs.chunk_by(|a, b| a.id == b.id) {
+        if crate::low_fuel() {
+            break;
+        }
         let Some(doc) = s.ix.full(group[0].id) else {
             continue;
         };

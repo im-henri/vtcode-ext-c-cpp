@@ -867,7 +867,39 @@ fn oversized_responses_are_trimmed_to_the_host_limit() {
     let tokens = json!({"data": (0..2_000_000u32).map(|i| i % 97).collect::<Vec<_>>()});
     let fitted = fit_response(tokens);
     let data = fitted["data"].as_array().unwrap();
-    assert!(data.len() % 5 == 0 && data.len() > 100_000);
+    assert!(data.len().is_multiple_of(5) && data.len() > 100_000);
     let edit = json!({"changes": {"file:///a.cpp": vec![json!({"range": {"start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 3}}, "newText": "xyz"}); 30_000]}});
     assert!(serde_json::to_vec(&fit_response(edit)).unwrap().len() <= MAX_RESPONSE);
+}
+
+#[test]
+fn class_view_lists_each_member_once_with_its_class_declaration() {
+    let mut t = T::new();
+    t.file("shape.h", "#pragma once\nstruct Shape { virtual double area() const = 0; virtual ~Shape(); };\nstruct Circle : Shape {\n    double area() const override;\n    double r;\n};\n");
+    t.file(
+        "shape.cpp",
+        "#include \"shape.h\"\ndouble Circle::area() const { return r * r; }\n",
+    );
+    t.open(
+        "main.cpp",
+        "#include \"shape.h\"\nint main() { Circle c; return c.area(); }\n",
+    );
+    let p = json!({"view": "class", "textDocument": {"uri": T::uri("main.cpp")}, "position": t.pos("main.cpp", "Circle |c;")});
+    let rows = t.req("vtcode/inspect", p.clone());
+    let rows = rows.as_array().unwrap();
+    let at = rows.iter().position(|r| r["label"] == "Methods").unwrap();
+    assert_eq!(rows[at]["detail"], "1", "{rows:?}");
+    assert_eq!(rows[at + 1]["label"], "area");
+    assert!(
+        rows[at + 1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("override"),
+        "{rows:?}"
+    );
+    // Cursor views answer only `vtcode/inspect`, document views only
+    // `vtcode/sidebar`: the host shows both lists one above the other.
+    assert_eq!(t.req("vtcode/sidebar", p), json!([]));
+    let outline = json!({"view": "outline", "textDocument": {"uri": T::uri("main.cpp")}, "position": t.pos("main.cpp", "Circle |c;")});
+    assert_eq!(t.req("vtcode/inspect", outline), json!([]));
 }

@@ -11,13 +11,15 @@ use std::collections::HashSet;
 
 pub fn view(s: &Server, method: &str, params: &Value) -> Option<Value> {
     let view = params["view"].as_str().unwrap_or("outline");
+    // The host shows a view's `vtcode/sidebar` rows (the document) above its
+    // `vtcode/inspect` rows (the cursor): each view answers only one of them.
     let rows = match (method, view) {
-        (_, "outline") => outline(s, params),
-        (_, "includes") => includes(s, params),
-        (_, "class") => class_view(s, params),
-        (_, "calls") => calls_view(s, params),
-        (_, "uses") => uses_view(s, params),
-        (_, "files") => files_view(s),
+        ("vtcode/sidebar", "outline") => outline(s, params),
+        ("vtcode/sidebar", "includes") => includes(s, params),
+        ("vtcode/sidebar", "files") => files_view(s),
+        ("vtcode/inspect", "class") => class_view(s, params),
+        ("vtcode/inspect", "calls") => calls_view(s, params),
+        ("vtcode/inspect", "uses") => uses_view(s, params),
         _ => Vec::new(),
     };
     Some(Value::Array(rows))
@@ -366,22 +368,25 @@ fn class_view(s: &Server, params: &Value) -> Vec<Value> {
         }),
     ];
     for (title, pred) in groups {
-        let own: Vec<&(D, Map, u8)> = members
+        let mut own: Vec<&(D, Map, u8)> = members
             .iter()
             .filter(|(d, _, depth)| *depth == 0 && pred(d.kind()) && !d.decl().has(flag::FRIEND))
             .collect();
+        // One row per member: the declaration in the class, which carries
+        // `virtual` and `override`, before an out-of-line definition.
+        own.sort_by_key(|(d, _, _)| !d.decl().qual.is_empty());
+        let mut seen = HashSet::new();
+        own.retain(|(d, _, _)| {
+            seen.insert((
+                d.name().to_string(),
+                crate::features::normalize_sig(&d.decl().sig),
+            ))
+        });
         if own.is_empty() {
             continue;
         }
         rows.push(section(title, own.len().to_string()));
-        let mut seen = HashSet::new();
         for (d, _, _) in own {
-            if !seen.insert((
-                d.name().to_string(),
-                crate::features::normalize_sig(&d.decl().sig),
-            )) {
-                continue;
-            }
             let mut v = row_for(s, d, None, 0);
             let decl = d.decl();
             let access = match decl.access {
@@ -538,9 +543,14 @@ fn calls_view(s: &Server, params: &Value) -> Vec<Value> {
         rows.push(json!({"kind": "history", "label": "Back", "navigation": {"back": 1}}));
     }
     // Callers.
-    let (refs, partial) = find_references(s, &r, f.id, std::slice::from_ref(&f), false);
+    let (refs, mut partial) = find_references(s, &r, f.id, std::slice::from_ref(&f), false);
     let mut callers: Vec<(D, Vec<(u32, u32, u32)>)> = Vec::new();
     for group in refs.chunk_by(|a, b| a.id == b.id) {
+        // Finding the caller parses the file again if it left the cache.
+        if crate::low_fuel() {
+            partial = true;
+            break;
+        }
         let Some(doc) = s.ix.full(group[0].id) else {
             continue;
         };
@@ -657,38 +667,29 @@ fn uses_view(s: &Server, params: &Value) -> Vec<Value> {
     if trail.is_some() {
         rows.push(json!({"kind": "history", "label": "Back", "navigation": {"back": 1}}));
     }
-    // References come grouped by file: load each file once. Reloading per
-    // reference would reparse files that dropped out of the parse cache.
-    let mut writes = 0;
+    // Rows only need each file's text and line index, which the index keeps:
+    // files the search parsed may have left the parse cache already.
+    let writes = refs.iter().filter(|x| x.write).count();
     let mut files = 0;
     let mut body = Vec::new();
     for group in refs.chunk_by(|a, b| a.id == b.id) {
         files += 1;
-        let did = group[0].id;
-        let Some(doc) = s.ix.full(did) else { continue };
-        let kinds: Vec<&str> = group
-            .iter()
-            .map(|x| {
-                if x.decl {
-                    "focus"
-                } else if is_write_at(&doc, x.start) {
-                    "write"
-                } else {
-                    "read"
-                }
-            })
-            .collect();
-        writes += kinds.iter().filter(|k| **k == "write").count();
         if body.len() >= 3000 {
             continue;
         }
-        let name =
-            s.ix.slot(did)
-                .map(|sl| sl.display_name())
-                .unwrap_or_default();
-        body.push(json!({"kind": "section", "label": name, "detail": group.len().to_string(), "collapsed": did != id && group.len() > 20}));
-        for (x, kind) in group.iter().zip(kinds) {
-            let line = source_line(&doc, x.start);
+        let did = group[0].id;
+        let Some(slot) = s.ix.slot(did) else { continue };
+        let doc = &slot.doc;
+        body.push(json!({"kind": "section", "label": slot.display_name(), "detail": group.len().to_string(), "collapsed": did != id && group.len() > 20}));
+        for x in group {
+            let kind = if x.decl {
+                "focus"
+            } else if x.write {
+                "write"
+            } else {
+                "read"
+            };
+            let line = source_line(doc, x.start);
             let (l, _) = doc.lines.position(&doc.text, x.start);
             let mut v = json!({"label": line.trim(), "kind": kind, "detail": format!("{}", l + 1)});
             if let Some(loc) = s.location(x.id, x.start, x.end) {
@@ -700,26 +701,9 @@ fn uses_view(s: &Server, params: &Value) -> Vec<Value> {
             body.push(v);
         }
     }
-    rows.push(json!({"kind": "info", "label": format!("{} uses{}", refs.len(), if partial { "+" } else { "" }), "detail": format!("{writes} writes · {files} files")}));
+    rows.push(json!({"kind": "info", "label": format!("{}{}", plural(refs.len(), "use"), if partial { "+" } else { "" }), "detail": format!("{} · {}", plural(writes, "write"), plural(files, "file"))}));
     rows.extend(body);
     rows
-}
-
-fn is_write_at(doc: &Doc, start: u32) -> bool {
-    let i = doc.toks.partition_point(|t| t.start < start);
-    if doc.toks.get(i).is_none_or(|t| t.start != start) {
-        return false;
-    }
-    let next = doc.toks.get(i + 1).map_or("", |t| t.text(&doc.text));
-    let prev = if i > 0 {
-        doc.toks[i - 1].text(&doc.text)
-    } else {
-        ""
-    };
-    matches!(
-        next,
-        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "|=" | "&=" | "^=" | "<<=" | ">>=" | "++" | "--"
-    ) || matches!(prev, "++" | "--")
 }
 
 // ── Files ──────────────────────────────────────────────────────────────
@@ -771,4 +755,9 @@ fn files_view(s: &Server) -> Vec<Value> {
         }
     }
     rows
+}
+
+/// `1 file`, `3 files`.
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }

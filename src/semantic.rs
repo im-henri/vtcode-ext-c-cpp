@@ -190,6 +190,10 @@ pub fn tokens(s: &Server, params: &Value) -> Option<Value> {
         if t.kind != K::Ident {
             continue;
         }
+        // A huge file colours as far as the budget goes.
+        if i % 4096 == 4095 && crate::low_fuel() {
+            break;
+        }
         let name = t.text(text);
         if is_keyword(name, doc.cpp) || matches!(name, "override" | "final" | "import" | "module") {
             continue;

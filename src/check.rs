@@ -167,6 +167,7 @@ fn member_checks(s: &Server, r: &R, id: u32, doc: &Rc<Doc>) -> Vec<Diag> {
     let mut cache: HashMap<(String, u32), Option<Ty>> = HashMap::new();
     let mut known: HashMap<String, bool> = HashMap::new();
     let text = &doc.text;
+    let mut seen = 0u32;
     for (i, t) in doc.toks.iter().enumerate() {
         if r.steps.get() > 150_000 {
             break;
@@ -174,6 +175,11 @@ fn member_checks(s: &Server, r: &R, id: u32, doc: &Rc<Doc>) -> Vec<Diag> {
         let op = t.text(text);
         if op != "." && op != "->" {
             continue;
+        }
+        // Very large files: report what was checked before the budget ends.
+        seen += 1;
+        if seen.is_multiple_of(64) && crate::low_fuel() {
+            break;
         }
         let Some(m) = doc.toks.get(i + 1).filter(|m| m.kind == K::Ident) else {
             continue;
@@ -292,6 +298,9 @@ fn out_of_line_checks(s: &Server, r: &R, id: u32, doc: &Rc<Doc>) -> Vec<Diag> {
     for (i, d) in doc.decls.iter().enumerate() {
         if d.qual.is_empty() || !d.kind.is_function() || !d.has(flag::DEF) {
             continue;
+        }
+        if i % 64 == 0 && crate::low_fuel() {
+            break;
         }
         if d.kind == Kind::Constructor || d.kind == Kind::Destructor {
             continue;

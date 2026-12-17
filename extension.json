@@ -10,7 +10,7 @@
     "language": "cpp",
     "filePatterns": ["*.c", "*.h", "*.cpp", "*.cc", "*.cxx", "*.c++", "*.hpp", "*.hh", "*.hxx", "*.h++", "*.inl", "*.ipp", "*.tpp", "*.tcc", "*.C", "*.H", "*.CPP", "*.HPP"],
     "workspaceFiles": true,
-    "sourceScope": { "fileListPatterns": ["*.f", "*.files"] },
+    "sourceScope": { "fileListPatterns": ["*.f", "*.files"], "defaultScope": "workspace" },
     "configFiles": [
       "compile_commands.json",
       "build/compile_commands.json",
@@ -29,8 +29,8 @@
     { "title": "Show includes and includers", "action": { "view": "includes" } }
   ],
   "sidebarViews": [
-    { "id": "outline", "group": "Browse", "title": "C++ · Outline", "description": "Symbols in this file" },
-    { "id": "includes", "group": "Browse", "title": "C++ · Includes", "description": "Headers and who includes this file" },
+    { "id": "outline", "group": "Browse", "title": "C++ · Outline", "description": "Symbols in this file", "inspect": false },
+    { "id": "includes", "group": "Browse", "title": "C++ · Includes", "description": "Headers and who includes this file", "inspect": false },
     { "id": "files", "group": "Browse", "title": "C++ · Files", "description": "Indexed sources and settings", "sourceBrowser": true, "inspect": false },
     { "id": "class", "group": "Symbols", "shareTrail": true, "title": "C++ · Class", "description": "Bases, members and derived classes" },
     { "id": "calls", "group": "Symbols", "shareTrail": true, "title": "C++ · Calls", "description": "Callers and callees" },

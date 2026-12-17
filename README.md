@@ -46,6 +46,8 @@ Open **Extension Views**, or right-click in the editor:
 - **Browse → Includes**: what this file includes, who includes it, and the
   build settings in use.
 - **Browse → Files**: indexed sources by folder, include paths and defines.
+  The whole workspace is indexed by default. Choose a folder or a file list
+  (`*.f`, `*.files`) there to narrow a large tree to one project.
 - **Symbols → Class**: bases, members by kind, inherited members and
   derived classes. Follow a base or derived class to explore it.
 - **Symbols → Calls**: callers, each expandable to its call sites, and the
@@ -87,7 +89,8 @@ workspace, such as a vendored SDK, are indexed like any other source.
 
 The index covers up to 8,192 files and 32 MiB of sources, as supplied by
 VTCode. Searches over the workspace stop early when a request's budget runs
-low and mark the count with `+`. Overload resolution and template deduction
+low and mark the count with `+`. In very large files, diagnostics and
+semantic colouring cover as much of the file as that budget allows. Overload resolution and template deduction
 are approximate. The extension never reports an error that depends on them.
 
 ## Build

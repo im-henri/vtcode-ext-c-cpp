@@ -105,6 +105,12 @@ impl<'a> R<'a> {
         if d >= MAX_DEPTH || s > 200_000 {
             return None;
         }
+        // Out of budget: every lookup comes back empty, so callers finish
+        // quickly with what they have instead of the host stopping them.
+        if s % 256 == 255 && crate::low_fuel() {
+            self.steps.set(200_001);
+            return None;
+        }
         self.steps.set(s + 1);
         self.depth.set(d + 1);
         Some(Guard(&self.depth))

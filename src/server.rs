@@ -15,7 +15,7 @@ pub struct Server {
     pub ix: Index,
     /// Unparsed live edits: uri -> (version, text).
     pending: HashMap<String, (i32, String)>,
-    pub derived: std::cell::RefCell<Option<(u64, Rc<HashMap<String, Vec<Entry>>>)>>,
+    pub derived: std::cell::RefCell<Option<Derived>>,
     /// Diagnostics of the last checked file: (index revision, file id).
     pub diag_cache: std::cell::RefCell<Option<(u64, u32, Rc<Vec<crate::check::Diag>>)>>,
 }
@@ -192,6 +192,15 @@ fn largest_list(v: &mut Value) -> Option<&mut Vec<Value>> {
     cur.as_array_mut()
 }
 
+/// The derived-class map and how far its build got.
+pub struct Derived {
+    rev: u64,
+    map: Rc<HashMap<String, Vec<Entry>>>,
+    /// The first workspace file not yet scanned.
+    next: u32,
+    done: bool,
+}
+
 pub fn capabilities() -> Value {
     json!({"capabilities":{
         "textDocumentSync": 2,
@@ -347,6 +356,11 @@ impl Server {
 
     /// Resolve a structural identifier token.
     pub fn resolve(&self, r: &R, id: u32, doc: &Rc<Doc>, tok: Tok) -> Vec<D> {
+        // Loops over a whole file or function resolve token after token:
+        // past the budget they get nothing and finish with what they have.
+        if crate::low_fuel() {
+            return Vec::new();
+        }
         let name = tok.text(&doc.text);
         // A declaration's own name.
         if let Some(i) = doc.decl_index_at(tok.start) {
@@ -482,15 +496,36 @@ impl Server {
     }
 
     /// Derived classes by base class full name.
+    /// Records by the base classes they name. Large workspaces take more than
+    /// one request's budget: the map is built in slices, resuming at the
+    /// next file, and each request uses what is there so far.
     pub fn derived(&self) -> Rc<HashMap<String, Vec<Entry>>> {
-        if let Some((rev, m)) = &*self.derived.borrow()
-            && *rev == self.ix.rev
-        {
-            return m.clone();
+        let mut cell = self.derived.borrow_mut();
+        let state = match &mut *cell {
+            Some(d) if d.rev == self.ix.rev => d,
+            _ => cell.insert(Derived {
+                rev: self.ix.rev,
+                map: Rc::default(),
+                next: 0,
+                done: false,
+            }),
+        };
+        if state.done {
+            return state.map.clone();
         }
-        let r = self.r();
-        let mut map: HashMap<String, Vec<Entry>> = HashMap::new();
+        let map = Rc::make_mut(&mut state.map);
+        let mut finished = true;
         for (id, slot) in self.ix.workspace_docs() {
+            if id < state.next {
+                continue;
+            }
+            if crate::low_fuel() {
+                state.next = id;
+                finished = false;
+                break;
+            }
+            // Each file gets the resolver's full step budget.
+            let r = self.r();
             for (i, d) in slot.doc.decls.iter().enumerate() {
                 if !d.kind.is_record() || d.ty.is_empty() || d.has(flag::FORWARD) {
                     continue;
@@ -507,9 +542,8 @@ impl Server {
                 }
             }
         }
-        let m = Rc::new(map);
-        *self.derived.borrow_mut() = Some((self.ix.rev, m.clone()));
-        m
+        state.done = finished;
+        state.map.clone()
     }
 
     pub fn closure_ids(&self, id: u32) -> Rc<HashSet<u32>> {
