@@ -1,0 +1,31 @@
+[package]
+name = "vtcode-cpp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Self-contained C and C++ language server for VTCode"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vtcode-extension-api = { path = "vendor/vtcode-extension-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+percent-encoding = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
+
+# Native stress runs that report panics instead of aborting.
+[profile.harness]
+inherits = "release"
+panic = "unwind"
+lto = false
+strip = false
+codegen-units = 16

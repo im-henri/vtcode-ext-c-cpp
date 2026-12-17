@@ -1,0 +1,39 @@
+{
+  "id": "vtcode.cpp",
+  "name": "C/C++ Navigator",
+  "version": "0.1.0",
+  "repository": "https://github.com/im-henri/vtcode-ext-cpp",
+  "description": "A self-contained C and C++ language server: completion through templates and the standard library, navigation, references and rename, hierarchies, diagnostics with quick fixes, macro expansion, and class, call and include explorers. No clangd or compiler needed.",
+  "apiVersion": "3",
+  "main": "cpp.wasm",
+  "languageServer": {
+    "language": "cpp",
+    "filePatterns": ["*.c", "*.h", "*.cpp", "*.cc", "*.cxx", "*.c++", "*.hpp", "*.hh", "*.hxx", "*.h++", "*.inl", "*.ipp", "*.tpp", "*.tcc", "*.C", "*.H", "*.CPP", "*.HPP"],
+    "workspaceFiles": true,
+    "sourceScope": { "fileListPatterns": ["*.f", "*.files"] },
+    "configFiles": [
+      "compile_commands.json",
+      "build/compile_commands.json",
+      "out/compile_commands.json",
+      "cmake-build-debug/compile_commands.json",
+      "cmake-build-release/compile_commands.json",
+      "compile_flags.txt",
+      ".vscode/c_cpp_properties.json"
+    ]
+  },
+  "editorContextMenu": [
+    { "title": "Explore class members and bases", "when": "word", "action": { "view": "class" } },
+    { "title": "Show callers and callees", "when": "word", "action": { "view": "calls" } },
+    { "title": "Show uses by file", "when": "word", "action": { "view": "uses" } },
+    { "title": "Browse file outline", "action": { "view": "outline" } },
+    { "title": "Show includes and includers", "action": { "view": "includes" } }
+  ],
+  "sidebarViews": [
+    { "id": "outline", "group": "Browse", "title": "C++ · Outline", "description": "Symbols in this file" },
+    { "id": "includes", "group": "Browse", "title": "C++ · Includes", "description": "Headers and who includes this file" },
+    { "id": "files", "group": "Browse", "title": "C++ · Files", "description": "Indexed sources and settings", "sourceBrowser": true, "inspect": false },
+    { "id": "class", "group": "Symbols", "shareTrail": true, "title": "C++ · Class", "description": "Bases, members and derived classes" },
+    { "id": "calls", "group": "Symbols", "shareTrail": true, "title": "C++ · Calls", "description": "Callers and callees" },
+    { "id": "uses", "group": "Symbols", "shareTrail": true, "title": "C++ · Uses", "description": "Reads and writes by file" }
+  ]
+}
