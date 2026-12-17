@@ -385,7 +385,7 @@ impl Server {
                 return macros;
             }
         }
-        let Some(ti) = doc.toks.iter().position(|t| t.start == tok.start) else {
+        let Some(ti) = doc.tok_index(tok.start) else {
             return Vec::new();
         };
         let loc = Loc {

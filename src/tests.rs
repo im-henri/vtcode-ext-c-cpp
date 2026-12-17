@@ -903,3 +903,58 @@ fn class_view_lists_each_member_once_with_its_class_declaration() {
     let outline = json!({"view": "outline", "textDocument": {"uri": T::uri("main.cpp")}, "position": t.pos("main.cpp", "Circle |c;")});
     assert_eq!(t.req("vtcode/inspect", outline), json!([]));
 }
+
+/// Large scopes are searched through a name index: it must find what a scan
+/// of the scope finds, in declaration order, in every scope.
+#[test]
+fn scope_name_index_matches_a_scan() {
+    let mut src = String::new();
+    for i in 0..40 {
+        src.push_str(&format!("int g{i};\nvoid f(int x{i});\n"));
+    }
+    src.push_str("int f(double);\nstruct S {\n");
+    for i in 0..20 {
+        src.push_str(&format!("  int m{i};\n"));
+    }
+    src.push_str("  int f;\n};\nint main() { int g3 = 1; int x0 = g3; return f(x0); }\n");
+    let doc = crate::parse::Doc::parse(src, true, &crate::pp::Env::default(), true);
+    let mut checked = 0;
+    for (s, scope) in doc.scopes.iter().enumerate() {
+        let mut names: Vec<&str> = scope
+            .decls
+            .iter()
+            .map(|&d| doc.name(&doc.decls[d as usize]))
+            .collect();
+        names.extend(["missing", ""]);
+        for name in names {
+            let scan: Vec<u32> = scope
+                .decls
+                .iter()
+                .copied()
+                .filter(|&d| doc.name(&doc.decls[d as usize]) == name)
+                .collect();
+            let indexed: Vec<u32> = doc.named_in(s as u32, name).collect();
+            assert_eq!(indexed, scan, "{name} in scope {s}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 100);
+    // Overloads come back in declaration order.
+    let fs: Vec<u32> = doc.named_in(0, "f").collect();
+    assert!(fs.len() >= 41 && fs.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn lookups_in_large_scopes_find_the_innermost_declaration() {
+    let mut src = String::new();
+    for i in 0..40 {
+        src.push_str(&format!("int g{i};\n"));
+    }
+    src.push_str("int main() {\n  int g3 = 1;\n  return g3;\n}\nint other() { return g3; }\n");
+    let mut t = T::new();
+    t.open("big.cpp", &src);
+    let lines = |v: Vec<(String, u64)>| v.into_iter().map(|d| d.1).collect::<Vec<_>>();
+    // The local in main shadows the global; other() sees the global.
+    assert_eq!(lines(t.def_line("big.cpp", "  return |g3;\n}")), [41]);
+    assert_eq!(lines(t.def_line("big.cpp", "{ return |g3; }")), [3]);
+}

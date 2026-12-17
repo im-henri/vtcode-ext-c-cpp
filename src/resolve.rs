@@ -188,9 +188,9 @@ impl<'a> R<'a> {
             let sc = &doc.scopes[s as usize];
             let local = matches!(sc.kind, SK::Function | SK::Block | SK::Lambda);
             let mut out = Vec::new();
-            for &di in &sc.decls {
+            for di in doc.named_in(s, name) {
                 let d = &doc.decls[di as usize];
-                if doc.name(d) != name || d.has(flag::FRIEND) {
+                if d.has(flag::FRIEND) {
                     continue;
                 }
                 if local && d.name.0 > loc.off && d.kind != Kind::Parameter {

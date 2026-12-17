@@ -459,7 +459,7 @@ fn member_context(
     tok: crate::lex::Tok,
     d: &D,
 ) -> (Map, Option<Ty>) {
-    let Some(ti) = doc.toks.iter().position(|t| t.start == tok.start) else {
+    let Some(ti) = doc.tok_index(tok.start) else {
         return (Map::new(), None);
     };
     let prev = if ti > 0 {
@@ -969,7 +969,7 @@ fn highlight(s: &Server, params: &Value) -> Option<Value> {
         if t.kind != K::Ident || t.text(&doc.text) != name {
             continue;
         }
-        let found = if doc.pp.iter().any(|p| p.start == t.start) {
+        let found = if doc.is_pp_tok(t.start) {
             s.macros(&r, id, &name)
         } else {
             s.resolve(&r, id, &doc, *t)
@@ -983,7 +983,7 @@ fn highlight(s: &Server, params: &Value) -> Option<Value> {
 }
 
 fn is_write(doc: &Doc, start: u32) -> bool {
-    let Some(i) = doc.toks.iter().position(|t| t.start == start) else {
+    let Some(i) = doc.tok_index(start) else {
         return false;
     };
     let next = doc.toks.get(i + 1).map_or("", |t| t.text(&doc.text));

@@ -97,27 +97,37 @@ fn classify(d: &crate::parse::Decl) -> (u32, u32) {
 struct Classifier<'a> {
     s: &'a Server,
     doc: &'a Doc,
-    by_name: HashMap<&'a str, Vec<u32>>,
-    global: HashMap<String, Option<(u32, u32)>>,
+    global: HashMap<(&'a str, bool, bool), Option<(u32, u32)>>,
     macros: HashSet<String>,
     closure: Rc<HashSet<u32>>,
 }
 
-impl Classifier<'_> {
-    fn chain(&self, off: u32) -> Vec<u32> {
-        let mut v = Vec::new();
-        let mut s = self.doc.scope_at(off);
-        while s != NONE && v.len() < 64 {
-            v.push(s);
-            s = self.doc.scopes[s as usize].parent;
+impl<'a> Classifier<'a> {
+    /// The innermost declaration of `name` visible at `off` in this file.
+    fn local(&self, name: &str, off: u32) -> Option<u32> {
+        let doc = self.doc;
+        let mut s = doc.scope_at(off);
+        let mut depth = 0;
+        while s != NONE && depth < 64 {
+            let sc = &doc.scopes[s as usize];
+            let local = matches!(sc.kind, SK::Function | SK::Block | SK::Lambda);
+            let found = doc.named_in(s, name).find(|&di| {
+                let d = &doc.decls[di as usize];
+                !(local && d.name.0 > off && d.kind != Kind::Parameter)
+            });
+            if found.is_some() {
+                return found;
+            }
+            s = sc.parent;
+            depth += 1;
         }
-        v
+        None
     }
 
     /// Kind of a name from the global index, preferring declarations that
     /// fit how it is used.
-    fn global_kind(&mut self, name: &str, member: bool, call: bool) -> Option<(u32, u32)> {
-        let key = format!("{name}\u{0}{member}{call}");
+    fn global_kind(&mut self, name: &'a str, member: bool, call: bool) -> Option<(u32, u32)> {
+        let key = (name, member, call);
         if let Some(v) = self.global.get(&key) {
             return *v;
         }
@@ -161,10 +171,6 @@ impl Classifier<'_> {
 pub fn tokens(s: &Server, params: &Value) -> Option<Value> {
     let (id, doc) = s.doc(params)?;
     let text = &doc.text;
-    let mut by_name: HashMap<&str, Vec<u32>> = HashMap::new();
-    for (i, d) in doc.decls.iter().enumerate() {
-        by_name.entry(doc.name(d)).or_default().push(i as u32);
-    }
     let closure = s.ix.closure(id);
     let mut macros = HashSet::new();
     for &did in closure.iter() {
@@ -179,7 +185,6 @@ pub fn tokens(s: &Server, params: &Value) -> Option<Value> {
     let mut c = Classifier {
         s,
         doc: &doc,
-        by_name,
         global: HashMap::new(),
         macros,
         closure,
@@ -253,8 +258,13 @@ pub fn tokens(s: &Server, params: &Value) -> Option<Value> {
     Some(json!({"data": data}))
 }
 
-fn classify_token(c: &mut Classifier, toks: &[Tok], i: usize, t: Tok) -> Option<(u32, u32)> {
-    let doc = c.doc;
+fn classify_token<'a>(
+    c: &mut Classifier<'a>,
+    toks: &[Tok],
+    i: usize,
+    t: Tok,
+) -> Option<(u32, u32)> {
+    let doc: &'a Doc = c.doc;
     let text = &doc.text;
     let name = t.text(text);
     // Declarations.
@@ -279,26 +289,8 @@ fn classify_token(c: &mut Classifier, toks: &[Tok], i: usize, t: Tok) -> Option<
     }
     if !member && !qualified {
         // Local scope chain.
-        if let Some(cands) = c.by_name.get(name) {
-            let chain = c.chain(t.start);
-            let mut best: Option<(usize, u32)> = None;
-            for &di in cands {
-                let d = &doc.decls[di as usize];
-                let Some(pos) = chain.iter().position(|&s| s == d.scope) else {
-                    continue;
-                };
-                let sc = &doc.scopes[d.scope as usize];
-                let local = matches!(sc.kind, SK::Function | SK::Block | SK::Lambda);
-                if local && d.name.0 > t.start && d.kind != Kind::Parameter {
-                    continue;
-                }
-                if best.is_none_or(|b| pos < b.0) {
-                    best = Some((pos, di));
-                }
-            }
-            if let Some((_, di)) = best {
-                return Some(classify(&doc.decls[di as usize]));
-            }
+        if let Some(di) = c.local(name, t.start) {
+            return Some(classify(&doc.decls[di as usize]));
         }
     }
     c.global_kind(name, member, call)

@@ -217,6 +217,33 @@ pub struct Doc {
     pub idents: Vec<u32>,
     /// Scopes sorted by start offset: `(start, index)`.
     pub scope_order: Vec<(u32, u32)>,
+    /// `(scope, name hash, declaration)` of large scopes, sorted; built by
+    /// the first lookup that needs it.
+    pub scope_names: std::cell::OnceCell<Vec<(u32, u32, u32)>>,
+}
+
+/// Scopes with more declarations than this are searched through
+/// `Doc::scope_names` instead of one by one.
+const INDEXED_SCOPE: usize = 16;
+
+/// Declarations of one name in one scope, in declaration order.
+pub enum Named<'a> {
+    Scan(&'a Doc, &'a str, std::slice::Iter<'a, u32>),
+    Indexed(&'a Doc, &'a str, std::slice::Iter<'a, (u32, u32, u32)>),
+}
+
+impl Iterator for Named<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Named::Scan(doc, name, it) => it
+                .find(|&&di| doc.name(&doc.decls[di as usize]) == *name)
+                .copied(),
+            Named::Indexed(doc, name, it) => it
+                .find(|e| doc.name(&doc.decls[e.2 as usize]) == *name)
+                .map(|e| e.2),
+        }
+    }
 }
 
 pub const NONE: u32 = u32::MAX;
@@ -3562,8 +3589,35 @@ impl Doc {
             scope_order,
             by_off,
             idents,
+            scope_names: Default::default(),
             text,
         }
+    }
+
+    /// Declarations named `name` directly in scope `s`, in declaration order.
+    pub fn named_in<'a>(&'a self, s: u32, name: &'a str) -> Named<'a> {
+        let decls = &self.scopes[s as usize].decls;
+        if decls.len() <= INDEXED_SCOPE {
+            return Named::Scan(self, name, decls.iter());
+        }
+        let index = self.scope_names.get_or_init(|| {
+            let mut v: Vec<(u32, u32, u32)> = Vec::new();
+            for (si, sc) in self.scopes.iter().enumerate() {
+                if sc.decls.len() > INDEXED_SCOPE {
+                    v.extend(
+                        sc.decls
+                            .iter()
+                            .map(|&di| (si as u32, hash(self.name(&self.decls[di as usize])), di)),
+                    );
+                }
+            }
+            v.sort_unstable();
+            v
+        });
+        let key = (s, hash(name));
+        let a = index.partition_point(|e| (e.0, e.1) < key);
+        let b = a + index[a..].partition_point(|e| (e.0, e.1) == key);
+        Named::Indexed(self, name, index[a..b].iter())
     }
 
     /// The declaration whose name starts at `off`.
@@ -3575,6 +3629,19 @@ impl Doc {
     pub fn decl_index_at(&self, off: u32) -> Option<u32> {
         let i = self.by_off.binary_search_by_key(&off, |e| e.0).ok()?;
         Some(self.by_off[i].1)
+    }
+
+    /// Index of the structural token that starts at `start`. Tokens are in
+    /// text order, so this is a binary search.
+    pub fn tok_index(&self, start: u32) -> Option<usize> {
+        let i = self.toks.partition_point(|t| t.start < start);
+        (self.toks.get(i)?.start == start).then_some(i)
+    }
+
+    /// Whether a directive token starts at `start`.
+    pub fn is_pp_tok(&self, start: u32) -> bool {
+        let i = self.pp.partition_point(|t| t.start < start);
+        self.pp.get(i).is_some_and(|t| t.start == start)
     }
 
     pub fn uses_ident(&self, name: &str) -> bool {

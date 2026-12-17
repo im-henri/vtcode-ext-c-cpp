@@ -403,7 +403,7 @@ pub fn completion(s: &Server, params: &Value) -> Option<Value> {
         let op_end = pre.len() as u32;
         let op_start = op_end - if arrow { 2 } else { 1 };
         // Token index of the operator.
-        let ti = doc.toks.iter().rposition(|t| t.start == op_start)?;
+        let ti = doc.tok_index(op_start)?;
         let start = expr_start(&doc, ti);
         let a = doc.toks[start].start;
         if a >= op_start {
@@ -810,7 +810,8 @@ fn include_completion(s: &Server, id: u32, doc: &Doc, off: u32, part: &str, afte
         Some(i) => (&typed[..=i], &typed[i + 1..]),
         None => ("", typed),
     };
-    let mut paths: HashSet<String> = HashSet::new();
+    // Sorted, so the reply is the same from run to run.
+    let mut paths: std::collections::BTreeSet<String> = Default::default();
     let cur =
         s.ix.slot(id)
             .map(|sl| sl.dir().to_string())

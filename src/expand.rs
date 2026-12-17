@@ -274,7 +274,7 @@ pub fn expand_at(s: &Server, id: u32, doc: &Rc<Doc>, tok: Tok) -> Option<String>
         defs: HashMap::new(),
         steps: 0,
     };
-    let i = doc.toks.iter().position(|t| t.start == tok.start)?;
+    let i = doc.tok_index(tok.start)?;
     let mut input = vec![PTok {
         text: tok.text(&doc.text).into(),
         ident: true,
