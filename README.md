@@ -40,7 +40,8 @@ budget added to the language provider API after that release.
 
 ## Sidebar views
 
-Open **Extension Views**, or right-click in the editor:
+Click **C++** in the activity bar (**◈** in VTCode 0.23.0 and older), run
+**View: Show C/C++ Navigator**, or right-click in the editor:
 
 - **Browse → Outline**: includes, macros and declarations in this file.
 - **Browse → Includes**: what this file includes, who includes it, and the

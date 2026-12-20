@@ -28,12 +28,13 @@
     { "title": "Browse file outline", "action": { "view": "outline" } },
     { "title": "Show includes and includers", "action": { "view": "includes" } }
   ],
+  "sidebar": { "icon": "C++" },
   "sidebarViews": [
-    { "id": "outline", "group": "Browse", "title": "C++ · Outline", "description": "Symbols in this file", "inspect": false },
-    { "id": "includes", "group": "Browse", "title": "C++ · Includes", "description": "Headers and who includes this file", "inspect": false },
-    { "id": "files", "group": "Browse", "title": "C++ · Files", "description": "Indexed sources and settings", "sourceBrowser": true, "inspect": false },
-    { "id": "class", "group": "Symbols", "shareTrail": true, "title": "C++ · Class", "description": "Bases, members and derived classes" },
-    { "id": "calls", "group": "Symbols", "shareTrail": true, "title": "C++ · Calls", "description": "Callers and callees" },
-    { "id": "uses", "group": "Symbols", "shareTrail": true, "title": "C++ · Uses", "description": "Reads and writes by file" }
+    { "id": "outline", "group": "Browse", "title": "Outline", "description": "Symbols in this file", "inspect": false },
+    { "id": "includes", "group": "Browse", "title": "Includes", "description": "Headers and who includes this file", "inspect": false },
+    { "id": "files", "group": "Browse", "title": "Files", "description": "Indexed sources and settings", "sourceBrowser": true, "inspect": false },
+    { "id": "class", "group": "Symbols", "shareTrail": true, "title": "Class", "description": "Bases, members and derived classes" },
+    { "id": "calls", "group": "Symbols", "shareTrail": true, "title": "Calls", "description": "Callers and callees" },
+    { "id": "uses", "group": "Symbols", "shareTrail": true, "title": "Uses", "description": "Reads and writes by file" }
   ]
 }
