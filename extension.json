@@ -1,7 +1,7 @@
 {
   "id": "vtcode.cpp",
   "name": "C/C++ Navigator",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "repository": "https://github.com/im-henri/vtcode-ext-c-cpp",
   "description": "A self-contained C and C++ language server: completion through templates and the standard library, navigation, references and rename, hierarchies, diagnostics with quick fixes, macro expansion, and class, call and include explorers. No clangd or compiler needed.",
   "apiVersion": "3",
