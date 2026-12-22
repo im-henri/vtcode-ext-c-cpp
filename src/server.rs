@@ -1,14 +1,14 @@
 //! The language server: document sync, request dispatch and the shared
 //! "what is under the cursor" logic used by every feature.
+use crate::fast::{HashMap, HashSet};
 use crate::index::{Entry, Index};
 use crate::lex::{K, Tok};
 use crate::parse::{Doc, Kind, flag};
 use crate::resolve::{D, Loc, R, V};
 use crate::text::pos;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use vtcode_extension_api::language::{LanguageServer, Update};
+use vtcode_extension_api::language::{LanguageServer, Look, Update, needs};
 
 #[derive(Default)]
 pub struct Server {
@@ -18,6 +18,11 @@ pub struct Server {
     pub derived: std::cell::RefCell<Option<Derived>>,
     /// Diagnostics of the last checked file: (index revision, file id).
     pub diag_cache: std::cell::RefCell<Option<(u64, u32, Rc<Vec<crate::check::Diag>>)>>,
+    /// The host loads other sources only when asked to.
+    pub(crate) on_demand: bool,
+    /// Searches the host has done for this server, and whether it had to
+    /// leave files out.
+    pub(crate) searched: HashMap<(Look, String), bool>,
 }
 
 /// Identity of a symbol across declarations, definitions and files.
@@ -56,6 +61,9 @@ pub enum Target {
 impl LanguageServer for Server {
     fn update(&mut self, update: Update, text: &str) {
         let uri = update.uri.clone();
+        if let Some(project) = &update.project {
+            self.ix.place(&uri, project, &update.includes);
+        }
         match update.version {
             // Live edits are parsed lazily before the next request.
             Some(version) => {
@@ -98,7 +106,30 @@ impl LanguageServer for Server {
     fn request(&mut self, method: &str, params: &Value) -> Value {
         crate::start_metering();
         match method {
-            "initialize" => return capabilities(),
+            "initialize" => {
+                self.on_demand = params["vtcode"]["onDemand"] == true;
+                return capabilities();
+            }
+            "vtcode/project" => {
+                if let Some(uri) = params["uri"].as_str() {
+                    self.ix.set_project(uri, strings(&params["settings"]));
+                }
+                return Value::Null;
+            }
+            "vtcode/links" => {
+                if let (Some(uri), Some(project)) =
+                    (params["uri"].as_str(), params["project"].as_str())
+                {
+                    let includes: Vec<(String, String)> =
+                        serde_json::from_value(params["includes"].clone()).unwrap_or_default();
+                    self.ix.place(uri, project, &includes);
+                }
+                return Value::Null;
+            }
+            "vtcode/searched" => {
+                self.note_search(params);
+                return Value::Null;
+            }
             "textDocument/didClose" => {
                 if let Some(uri) = params["textDocument"]["uri"].as_str() {
                     self.pending.remove(uri);
@@ -114,6 +145,15 @@ impl LanguageServer for Server {
         }
         self.flush();
         self.ix.budget.set(0);
+        let uri = params["textDocument"]["uri"].as_str();
+        self.ix
+            .look_from(uri.or_else(|| params["item"]["uri"].as_str()));
+        if self.on_demand
+            && params["vtcodeFinal"] != true
+            && let Some((look, words)) = crate::needs::needs(self, method, params)
+        {
+            return needs(look, &words);
+        }
         let result = crate::features::dispatch(&*self, method, params);
         fit_response(result.unwrap_or(Value::Null))
     }
@@ -231,7 +271,34 @@ pub fn capabilities() -> Value {
     }})
 }
 
+fn strings(v: &Value) -> Vec<String> {
+    let list = v.as_array().into_iter().flatten();
+    list.filter_map(|x| x.as_str().map(str::to_string))
+        .collect()
+}
+
 impl Server {
+    /// The host finished a search, or its results no longer hold.
+    fn note_search(&mut self, params: &Value) {
+        if params["reset"] == true {
+            self.searched.clear();
+            return;
+        }
+        let Ok(look) = serde_json::from_value::<Look>(params["look"].clone()) else {
+            return;
+        };
+        if look == Look::Headers {
+            self.ix.headers = strings(&params["paths"])
+                .iter()
+                .map(|uri| crate::index::path_key(uri))
+                .collect();
+        }
+        for word in strings(&params["words"]) {
+            self.searched
+                .insert((look, word), params["limited"] == true);
+        }
+    }
+
     pub fn flush(&mut self) {
         if self.pending.is_empty() {
             return;
@@ -338,7 +405,6 @@ impl Server {
         let v: Vec<D> = self
             .ix
             .entries(name)
-            .iter()
             .filter_map(|&e| r.d(e))
             .filter(|d| d.kind() == Kind::Macro)
             .collect();

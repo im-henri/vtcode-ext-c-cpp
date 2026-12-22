@@ -1,4 +1,5 @@
 //! Navigation, hover, references, symbols and structure requests.
+use crate::fast::{HashMap, HashSet};
 use crate::index::Entry;
 use crate::lex::K;
 use crate::parse::{Doc, Kind, NONE, SK, flag};
@@ -6,8 +7,8 @@ use crate::resolve::{D, Loc, Map, R, params};
 use crate::server::{Key, Server, Target, key_of};
 use crate::types::Ty;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use vtcode_extension_api::language::Look;
 
 /// Bytes that may be parsed on demand while answering one request.
 pub const PARSE_BUDGET: usize = 24 << 20;
@@ -365,7 +366,7 @@ pub fn hover_markdown(s: &Server, r: &R, d: &D, map: &Map, use_type: Option<&Ty>
     }
     if decl.kind.is_record() {
         let full = d.full_name();
-        let members = s.ix.members.get(full.as_str()).map_or(0, |v| v.len());
+        let members = s.ix.members_of(full.as_str()).count();
         if members > 0 {
             md.push_str(&format!("\n{members} members\n"));
         }
@@ -460,7 +461,7 @@ fn member_context(
     d: &D,
 ) -> (Map, Option<Ty>) {
     let Some(ti) = doc.tok_index(tok.start) else {
-        return (Map::new(), None);
+        return (Map::default(), None);
     };
     let prev = if ti > 0 {
         doc.toks[ti - 1].text(&doc.text)
@@ -496,10 +497,10 @@ fn member_context(
     let _ = s;
     let decl = d.decl();
     if d.kind().is_value() && (decl.ty.contains("auto") || decl.has(flag::BINDING)) {
-        return (Map::new(), None);
+        return (Map::default(), None);
     }
     if d.kind().is_value() && !decl.ty.is_empty() {
-        let t = r.type_of(d, &Map::new());
+        let t = r.type_of(d, &Map::default());
         let shown = t.display();
         if shown.replace(' ', "") != decl.ty.replace(' ', "")
             && t.name.starts_with("::")
@@ -508,17 +509,17 @@ fn member_context(
             // Show what a typedef'd declared type resolves to.
             let declared = Ty::parse(&decl.ty);
             if declared.name.trim_start_matches("::") != t.name.trim_start_matches("::") {
-                return (Map::new(), Some(t));
+                return (Map::default(), Some(t));
             }
         }
     }
-    (Map::new(), None)
+    (Map::default(), None)
 }
 
 // ── Navigation ─────────────────────────────────────────────────────────
 
 fn locations(s: &Server, ds: &[D]) -> Value {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let v: Vec<Value> = ds
         .iter()
         .filter(|d| seen.insert(d.entry()))
@@ -527,7 +528,7 @@ fn locations(s: &Server, ds: &[D]) -> Value {
     Value::Array(v)
 }
 
-fn is_definition(d: &D) -> bool {
+pub fn is_definition(d: &D) -> bool {
     let decl = d.decl();
     match decl.kind {
         k if k.is_record() || k == Kind::Enum => !decl.has(flag::FORWARD),
@@ -660,7 +661,7 @@ fn implementation(s: &Server, params: &Value) -> Option<Value> {
     let mut out: Vec<D> = Vec::new();
     if d.kind().is_record() {
         let mut stack = vec![d.full_name()];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(full) = stack.pop() {
             if !seen.insert(full.clone()) {
                 continue;
@@ -676,7 +677,7 @@ fn implementation(s: &Server, params: &Value) -> Option<Value> {
         // Overrides in derived classes, or the definition.
         let class = d.container();
         let mut stack = vec![class];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let sig = normalize_sig(&d.decl().sig);
         while let Some(full) = stack.pop() {
             if !seen.insert(full.clone()) {
@@ -739,7 +740,7 @@ pub fn find_references(
     syms: &[D],
     include_decl: bool,
 ) -> (Vec<Ref>, bool) {
-    let mut keys: HashSet<Key> = HashSet::new();
+    let mut keys: HashSet<Key> = HashSet::default();
     let mut name = String::new();
     for d in syms {
         keys.insert(key_of(d));
@@ -754,11 +755,14 @@ pub fn find_references(
         return (Vec::new(), false);
     }
     let local_only = keys.iter().all(|k| matches!(k, Key::Local(..)));
+    if !local_only {
+        s.ix.look_also_from(syms.iter().map(|d| d.id));
+    }
     let is_macro = syms.iter().any(|d| d.kind() == Kind::Macro);
     // Every indexed declaration of this name is the target: plain token
     // matches are enough unless a file declares a local of the same name.
     let unique = !local_only
-        && s.ix.entries(&name).iter().all(|e| {
+        && s.ix.entries(&name).all(|e| {
             r.d(*e).is_some_and(|d| {
                 keys.contains(&key_of(&d))
                     || d.kind().is_function() && d.kind() == Kind::Constructor
@@ -797,7 +801,7 @@ pub fn find_references(
         let fast = unique && !has_local;
         // Plain uses in the same class or namespace resolve alike: look the
         // name up once per such scope. Common type names have thousands of uses.
-        let mut by_scope: HashMap<u32, bool> = HashMap::new();
+        let mut by_scope: HashMap<u32, bool> = HashMap::default();
         for (ti, t) in doc.toks.iter().enumerate() {
             if t.kind != K::Ident || t.text(&doc.text) != name {
                 continue;
@@ -1037,8 +1041,16 @@ fn rename(s: &Server, params: &Value) -> Option<Value> {
     }
     let (id, _, _, syms) = rename_target(s, params)?;
     let r = s.r();
-    let (refs, _) = find_references(s, &r, id, &syms, true);
-    let mut changes: HashMap<String, Vec<Value>> = HashMap::new();
+    let (refs, partial) = find_references(s, &r, id, &syms, true);
+    let name = syms[0].name().trim_start_matches('~');
+    let limited = s.searched.get(&(Look::Everywhere, name.to_string())) == Some(&true);
+    if partial || limited {
+        // A rename that misses uses breaks the build.
+        return Some(
+            json!({"vtcodeError": format!("'{name}' is used in too many files to rename all of them safely")}),
+        );
+    }
+    let mut changes: HashMap<String, Vec<Value>> = HashMap::default();
     for x in refs {
         let Some(slot) = s.ix.slot(x.id) else {
             continue;
@@ -1094,7 +1106,7 @@ fn parent_decl(doc: &Doc, d: &crate::parse::Decl) -> Option<u32> {
 
 fn document_symbols(s: &Server, params: &Value) -> Option<Value> {
     let (_, doc) = s.doc(params)?;
-    let mut children: HashMap<Option<u32>, Vec<u32>> = HashMap::new();
+    let mut children: HashMap<Option<u32>, Vec<u32>> = HashMap::default();
     for (i, d) in doc.decls.iter().enumerate() {
         if doc.is_local(d)
             || matches!(d.kind, Kind::Parameter | Kind::TemplateParam | Kind::Using)
@@ -1207,7 +1219,7 @@ pub fn fuzzy(query: &str, name: &str) -> Option<i32> {
 fn workspace_symbols(s: &Server, query: &str) -> Value {
     let r = s.r();
     let mut hits: Vec<(i32, Entry)> = Vec::new();
-    for (name, entries) in &s.ix.names {
+    for (name, entries) in s.ix.all_names() {
         let Some(score) = fuzzy(query, name) else {
             continue;
         };
@@ -1544,7 +1556,7 @@ fn outgoing_calls(s: &Server, params: &Value) -> Option<Value> {
     let body = &doc.scopes[decl.body as usize];
     let (a, b) = (body.start, body.end);
     let mut by_callee: Vec<(D, Vec<Value>)> = Vec::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_names: HashSet<String> = HashSet::default();
     let _ = &mut seen_names;
     for (i, t) in doc.toks.iter().enumerate() {
         if t.start < a || t.end > b || t.kind != K::Ident {
@@ -1589,7 +1601,7 @@ fn prepare_type_hierarchy(s: &Server, params: &Value) -> Option<Value> {
     let rec = if d.kind().is_record() {
         r.record(&d.full_name())?
     } else {
-        let mut t = r.type_of(d, &Map::new());
+        let mut t = r.type_of(d, &Map::default());
         while t.ptr > 0 {
             t = t.deref().unwrap();
         }
@@ -1602,7 +1614,7 @@ fn supertypes(s: &Server, params: &Value) -> Option<Value> {
     let r = s.r();
     let d = item_decl(s, &r, &params["item"])?;
     let out: Vec<Value> = r
-        .bases_of(&d, &Map::new())
+        .bases_of(&d, &Map::default())
         .into_iter()
         .filter_map(|b| r.record(b.name.trim_start_matches("::")))
         .filter_map(|rec| hierarchy_item(s, &rec))

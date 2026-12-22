@@ -1,10 +1,10 @@
 //! Declaration-level C/C++ parser. It is deliberately forgiving: it never
 //! fails, keeps going after errors and records scopes, declarations and their
 //! textual types for the index and the type evaluator.
+use crate::fast::{HashMap, HashSet};
 use crate::lex::{self, K, Tok};
 use crate::pp::{self, Env, Pre};
 use crate::text::Lines;
-use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Kind {
@@ -248,132 +248,140 @@ impl Iterator for Named<'_> {
 
 pub const NONE: u32 = u32::MAX;
 
-const CPP_ONLY: &[&str] = &[
-    "alignas",
-    "alignof",
-    "and",
-    "and_eq",
-    "bitand",
-    "bitor",
-    "bool",
-    "catch",
-    "char8_t",
-    "char16_t",
-    "char32_t",
-    "class",
-    "compl",
-    "concept",
-    "consteval",
-    "constexpr",
-    "constinit",
-    "const_cast",
-    "co_await",
-    "co_return",
-    "co_yield",
-    "decltype",
-    "delete",
-    "dynamic_cast",
-    "explicit",
-    "export",
-    "false",
-    "friend",
-    "mutable",
-    "namespace",
-    "new",
-    "noexcept",
-    "not",
-    "not_eq",
-    "nullptr",
-    "operator",
-    "or",
-    "or_eq",
-    "private",
-    "protected",
-    "public",
-    "reinterpret_cast",
-    "requires",
-    "static_assert",
-    "static_cast",
-    "template",
-    "this",
-    "thread_local",
-    "throw",
-    "true",
-    "try",
-    "typeid",
-    "typename",
-    "using",
-    "virtual",
-    "wchar_t",
-    "xor",
-    "xor_eq",
-];
+fn is_c_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "auto"
+            | "break"
+            | "case"
+            | "char"
+            | "const"
+            | "continue"
+            | "default"
+            | "do"
+            | "double"
+            | "else"
+            | "enum"
+            | "extern"
+            | "float"
+            | "for"
+            | "goto"
+            | "if"
+            | "inline"
+            | "int"
+            | "long"
+            | "register"
+            | "restrict"
+            | "return"
+            | "short"
+            | "signed"
+            | "sizeof"
+            | "static"
+            | "struct"
+            | "switch"
+            | "typedef"
+            | "union"
+            | "unsigned"
+            | "void"
+            | "volatile"
+            | "while"
+            | "_Alignas"
+            | "_Alignof"
+            | "_Atomic"
+            | "_Bool"
+            | "_Complex"
+            | "_Generic"
+            | "_Imaginary"
+            | "_Noreturn"
+            | "_Static_assert"
+            | "_Thread_local"
+            | "asm"
+            | "__asm__"
+            | "__asm"
+            | "typeof"
+            | "__typeof__"
+            | "__attribute__"
+            | "__declspec"
+            | "__extension__"
+            | "__inline"
+            | "__inline__"
+            | "__forceinline"
+            | "__restrict"
+            | "__restrict__"
+            | "__volatile__"
+            | "__const"
+            | "static_assert"
+    )
+}
 
-const C_KEYWORDS: &[&str] = &[
-    "auto",
-    "break",
-    "case",
-    "char",
-    "const",
-    "continue",
-    "default",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "extern",
-    "float",
-    "for",
-    "goto",
-    "if",
-    "inline",
-    "int",
-    "long",
-    "register",
-    "restrict",
-    "return",
-    "short",
-    "signed",
-    "sizeof",
-    "static",
-    "struct",
-    "switch",
-    "typedef",
-    "union",
-    "unsigned",
-    "void",
-    "volatile",
-    "while",
-    "_Alignas",
-    "_Alignof",
-    "_Atomic",
-    "_Bool",
-    "_Complex",
-    "_Generic",
-    "_Imaginary",
-    "_Noreturn",
-    "_Static_assert",
-    "_Thread_local",
-    "asm",
-    "__asm__",
-    "__asm",
-    "typeof",
-    "__typeof__",
-    "__attribute__",
-    "__declspec",
-    "__extension__",
-    "__inline",
-    "__inline__",
-    "__forceinline",
-    "__restrict",
-    "__restrict__",
-    "__volatile__",
-    "__const",
-    "static_assert",
-];
+fn is_cpp_only(s: &str) -> bool {
+    matches!(
+        s,
+        "alignas"
+            | "alignof"
+            | "and"
+            | "and_eq"
+            | "bitand"
+            | "bitor"
+            | "bool"
+            | "catch"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "class"
+            | "compl"
+            | "concept"
+            | "consteval"
+            | "constexpr"
+            | "constinit"
+            | "const_cast"
+            | "co_await"
+            | "co_return"
+            | "co_yield"
+            | "decltype"
+            | "delete"
+            | "dynamic_cast"
+            | "explicit"
+            | "export"
+            | "false"
+            | "friend"
+            | "mutable"
+            | "namespace"
+            | "new"
+            | "noexcept"
+            | "not"
+            | "not_eq"
+            | "nullptr"
+            | "operator"
+            | "or"
+            | "or_eq"
+            | "private"
+            | "protected"
+            | "public"
+            | "reinterpret_cast"
+            | "requires"
+            | "static_cast"
+            | "template"
+            | "this"
+            | "thread_local"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeid"
+            | "typename"
+            | "using"
+            | "virtual"
+            | "wchar_t"
+            | "xor"
+            | "xor_eq"
+    )
+}
 
 pub fn is_keyword(s: &str, cpp: bool) -> bool {
-    C_KEYWORDS.contains(&s) || (cpp && CPP_ONLY.contains(&s))
+    // `reinterpret_cast` is the longest, and none has a capital first letter.
+    (2..=16).contains(&s.len())
+        && !s.as_bytes()[0].is_ascii_uppercase()
+        && (is_c_keyword(s) || (cpp && is_cpp_only(s)))
 }
 
 pub fn is_type_keyword(s: &str) -> bool {
@@ -3338,7 +3346,7 @@ pub fn brace_effect(src: &str, body: &[Tok]) -> (u8, u8) {
 fn pairs(
     src: &str,
     toks: &[Tok],
-    macros: &HashMap<&str, (u8, u8)>,
+    macros: Option<impl Fn(&str) -> (u8, u8)>,
     diags: &mut Vec<Diag>,
 ) -> Vec<u32> {
     let mut pair = vec![NONE; toks.len()];
@@ -3370,7 +3378,8 @@ fn pairs(
     };
     for (i, t) in toks.iter().enumerate() {
         if t.kind == K::Ident {
-            if let Some(&(c, o)) = macros.get(t.text(src)) {
+            if let Some(macros) = &macros {
+                let (c, o) = macros(t.text(src));
                 for _ in 0..c {
                     close(&mut stack, &mut pair, diags, i, b'{');
                 }
@@ -3383,13 +3392,12 @@ fn pairs(
         if t.kind != K::Punct {
             continue;
         }
-        match t.text(src) {
-            "(" => stack.push((i, b'(')),
-            "[" => stack.push((i, b'[')),
-            "{" => stack.push((i, b'{')),
-            ")" => close(&mut stack, &mut pair, diags, i, b'('),
-            "]" => close(&mut stack, &mut pair, diags, i, b'['),
-            "}" => close(&mut stack, &mut pair, diags, i, b'{'),
+        // Longer punctuation never starts with a bracket.
+        match src.as_bytes()[t.start as usize] {
+            open @ (b'(' | b'[' | b'{') => stack.push((i, open)),
+            b')' => close(&mut stack, &mut pair, diags, i, b'('),
+            b']' => close(&mut stack, &mut pair, diags, i, b'['),
+            b'}' => close(&mut stack, &mut pair, diags, i, b'{'),
             _ => {}
         }
     }
@@ -3452,28 +3460,27 @@ impl Doc {
                 .filter(|t| !pp::in_ranges(&pre.excluded, t.start))
                 .collect()
         };
-        let mut brace_macros: HashMap<&str, (u8, u8)> = env
-            .brace_macros
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
-            .collect();
+        // This file's own macros hide those of other files.
+        let mut own: HashMap<&str, (u8, u8)> = HashMap::default();
         for m in &pre.macros {
             if m.live == pp::Live::Dead {
                 continue;
             }
             let effect = brace_effect(&text, &lexed.pp[m.body.clone()]);
             let name = &text[m.name.0 as usize..m.name.1 as usize];
-            if effect != (0, 0) {
-                brace_macros.insert(name, effect);
-            } else {
-                brace_macros.remove(name);
+            if effect != (0, 0) || env.brace_macros.contains_key(name) {
+                own.insert(name, effect);
             }
         }
-        let pair = pairs(&text, &toks, &brace_macros, &mut diags);
+        let brace = (!own.is_empty() || !env.brace_macros.is_empty()).then_some(|name: &str| {
+            let found = own.get(name).or_else(|| env.brace_macros.get(name));
+            found.copied().unwrap_or((0, 0))
+        });
+        let pair = pairs(&text, &toks, brace, &mut diags);
         // Object-like macros with empty or specifier-only bodies vanish in
         // declarations; function-like macros are recognised as invocations.
-        let mut quiet = HashSet::new();
-        let mut fn_macros = HashSet::new();
+        let mut quiet = HashSet::default();
+        let mut fn_macros = HashSet::default();
         for m in &pre.macros {
             let name = &text[m.name.0 as usize..m.name.1 as usize];
             if m.params.is_some() {

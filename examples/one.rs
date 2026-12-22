@@ -39,6 +39,7 @@ fn main() {
                     version: None,
                     range: None,
                     config: false,
+                    ..Default::default()
                 },
                 &t,
             );
@@ -52,6 +53,7 @@ fn main() {
             version: Some(1),
             range: None,
             config: false,
+            ..Default::default()
         },
         &text,
     );

@@ -52,19 +52,25 @@ pub struct Lexed {
     pub errors: Vec<(u32, u32, &'static str)>,
 }
 
-const PUNCT3: [&str; 5] = ["<=>", "->*", "...", "<<=", "%:%"];
-const PUNCT2: [&str; 22] = [
-    "::", "->", "++", "--", "<<", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=",
-    "&=", "|=", "^=", ".*", "##", "<:",
-];
+/// Bytes of identifiers.
+const WORD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        let c = b as u8;
+        table[b] = c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+        b += 1;
+    }
+    table
+};
 
 #[inline]
 fn ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
+    WORD[b as usize] && !b.is_ascii_digit()
 }
 #[inline]
 fn ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+    WORD[b as usize]
 }
 
 struct Lexer<'a> {
@@ -105,22 +111,28 @@ impl<'a> Lexer<'a> {
                     .push((start as u32, start as u32 + 2, "Unterminated comment"));
                 break;
             }
-            if self.s[self.i] == b'*' && self.s[self.i + 1] == b'/' {
-                self.i += 2;
-                break;
+            // Either byte of the end can be here; anything else skips two.
+            match self.s[self.i + 1] {
+                b'/' if self.s[self.i] == b'*' => {
+                    self.i += 2;
+                    break;
+                }
+                b'*' => self.i += 1,
+                _ => self.i += 2,
             }
-            self.i += 1;
         }
         self.out.comments.push((start as u32, self.i as u32));
     }
 
     fn line_comment(&mut self) {
         let start = self.i;
-        while self.i < self.s.len() && self.s[self.i] != b'\n' {
-            if self.splice() {
-                continue;
+        while let Some(&b) = self.s.get(self.i) {
+            if b == b'\n' {
+                break;
             }
-            self.i += 1;
+            if b != b'\\' || !self.splice() {
+                self.i += 1;
+            }
         }
         let mut end = self.i;
         if end > start && self.s[end - 1] == b'\r' {
@@ -263,25 +275,24 @@ impl<'a> Lexer<'a> {
 
     fn punct(&mut self, start: usize) -> Tok {
         let rest = &self.s[self.i..];
-        let mut len = 1;
-        for p in PUNCT3 {
-            if rest.starts_with(p.as_bytes()) {
-                len = 3;
-                break;
-            }
-        }
-        if len == 1 {
-            for p in PUNCT2 {
-                if rest.starts_with(p.as_bytes()) {
-                    len = 2;
-                    break;
-                }
-            }
-        }
         // `>>` is split so template argument lists close one at a time.
-        if rest.starts_with(b">>") {
-            len = 1;
-        }
+        let mut len = match (rest[0], self.peek(1), self.peek(2)) {
+            (b'<', b'=', b'>')
+            | (b'-', b'>', b'*')
+            | (b'.', b'.', b'.')
+            | (b'<', b'<', b'=')
+            | (b'%', b':', b'%') => 3,
+            (b':', b':', _)
+            | (b'-', b'>' | b'-' | b'=', _)
+            | (b'+', b'+' | b'=', _)
+            | (b'<', b'<' | b'=' | b':', _)
+            | (b'>' | b'=' | b'!' | b'*' | b'/' | b'%' | b'^', b'=', _)
+            | (b'&', b'&' | b'=', _)
+            | (b'|', b'|' | b'=', _)
+            | (b'.', b'*', _)
+            | (b'#', b'#', _) => 2,
+            _ => 1,
+        };
         // A non-ASCII byte here is not punctuation; keep UTF-8 boundaries.
         if rest[0] >= 0x80 {
             len = 1;

@@ -1,11 +1,11 @@
 //! Semantic tokens and inlay hints.
+use crate::fast::{HashMap, HashSet};
 use crate::lex::{K, Tok};
 use crate::parse::{Doc, Kind, NONE, SK, flag, is_keyword};
 use crate::resolve::{Loc, Map};
 use crate::server::{Server, expr_start};
 use crate::text::range_of;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub const TYPES: &[&str] = &[
@@ -98,7 +98,8 @@ struct Classifier<'a> {
     s: &'a Server,
     doc: &'a Doc,
     global: HashMap<(&'a str, bool, bool), Option<(u32, u32)>>,
-    macros: HashSet<String>,
+    /// Whether a name is a macro in the files reached by includes.
+    macros: HashMap<&'a str, bool>,
     closure: Rc<HashSet<u32>>,
 }
 
@@ -124,6 +125,26 @@ impl<'a> Classifier<'a> {
         None
     }
 
+    fn is_macro(&mut self, name: &'a str) -> bool {
+        if let Some(&known) = self.macros.get(name) {
+            return known;
+        }
+        let found = self.s.ix.entries(name).any(|e| {
+            self.closure.contains(&e.doc)
+                && self.s.ix.slot(e.doc).is_some_and(|slot| {
+                    {
+                        // In text order.
+                        let macros = &slot.doc.pre.macros;
+                        macros
+                            .binary_search_by_key(&e.off, |m| m.name.0)
+                            .is_ok_and(|i| !macros[i].guard)
+                    }
+                })
+        });
+        self.macros.insert(name, found);
+        found
+    }
+
     /// Kind of a name from the global index, preferring declarations that
     /// fit how it is used.
     fn global_kind(&mut self, name: &'a str, member: bool, call: bool) -> Option<(u32, u32)> {
@@ -133,7 +154,7 @@ impl<'a> Classifier<'a> {
         }
         let r = self.s.r();
         let mut best: Option<(i32, (u32, u32))> = None;
-        for &e in self.s.ix.entries(name).iter().take(64) {
+        for &e in self.s.ix.entries(name).take(64) {
             let Some(d) = r.d(e) else { continue };
             let decl = d.decl();
             if decl.kind == Kind::Using {
@@ -172,21 +193,11 @@ pub fn tokens(s: &Server, params: &Value) -> Option<Value> {
     let (id, doc) = s.doc(params)?;
     let text = &doc.text;
     let closure = s.ix.closure(id);
-    let mut macros = HashSet::new();
-    for &did in closure.iter() {
-        if let Some(slot) = s.ix.slot(did) {
-            for m in &slot.doc.pre.macros {
-                if !m.guard {
-                    macros.insert(slot.doc.text[m.name.0 as usize..m.name.1 as usize].to_string());
-                }
-            }
-        }
-    }
     let mut c = Classifier {
         s,
         doc: &doc,
-        global: HashMap::new(),
-        macros,
+        global: HashMap::default(),
+        macros: HashMap::default(),
         closure,
     };
     let mut spans: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -213,7 +224,7 @@ pub fn tokens(s: &Server, params: &Value) -> Option<Value> {
             let name = t.text(text);
             if doc.decl_at(t.start).is_some_and(|d| d.kind == Kind::Macro) {
                 spans.push((t.start, t.end, T_MACRO, M_DECL));
-            } else if c.macros.contains(name) && name != "defined" {
+            } else if name != "defined" && c.is_macro(name) {
                 spans.push((t.start, t.end, T_MACRO, 0));
             }
         }
@@ -272,7 +283,7 @@ fn classify_token<'a>(
         let (ty, m) = classify(d);
         return Some((ty, m | M_DECL));
     }
-    if c.macros.contains(name) {
+    if c.is_macro(name) {
         return Some((T_MACRO, 0));
     }
     let prev = if i > 0 { toks[i - 1].text(text) } else { "" };
@@ -324,7 +335,7 @@ pub fn inlay_hints(s: &Server, params: &Value) -> Option<Value> {
             id,
             idx: i as u32,
         };
-        let t = r.type_of(&dd, &Map::new());
+        let t = r.type_of(&dd, &Map::default());
         if t.is_unknown() || t.name == "<lambda>" || t.name.contains("auto") {
             continue;
         }

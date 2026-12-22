@@ -87,6 +87,7 @@ fn main() {
                 version: None,
                 range: None,
                 config: false,
+                ..Default::default()
             },
             &text,
         );
@@ -145,6 +146,7 @@ fn main() {
                 version: Some(1),
                 range: None,
                 config: false,
+                ..Default::default()
             },
             &text,
         );
@@ -279,6 +281,7 @@ fn main() {
                     version: Some(2 + k as i32),
                     range: Some([end, end]),
                     config: false,
+                    ..Default::default()
                 },
                 ".",
             );
@@ -297,6 +300,7 @@ fn main() {
                     version: Some(1000 + k as i32),
                     range: Some([end, end + 1]),
                     config: false,
+                    ..Default::default()
                 },
                 "",
             );

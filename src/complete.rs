@@ -1,4 +1,5 @@
 //! Completion and signature help.
+use crate::fast::{HashMap, HashSet};
 use crate::features::{fuzzy, signature};
 use crate::index::Entry;
 use crate::lex::K;
@@ -7,7 +8,6 @@ use crate::resolve::{D, Loc, Map, R, params, pick_overload};
 use crate::server::{Server, expr_start};
 use crate::types::Ty;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 const LIMIT: usize = 300;
@@ -349,7 +349,7 @@ pub fn completion(s: &Server, params: &Value) -> Option<Value> {
                 r: &r,
                 prefix: rest_t.to_string(),
                 out: Vec::new(),
-                seen: HashMap::new(),
+                seen: HashMap::default(),
                 paren_follows: false,
                 capped: false,
                 include_edit: None,
@@ -366,7 +366,7 @@ pub fn completion(s: &Server, params: &Value) -> Option<Value> {
             r: &r,
             prefix: prefix.to_string(),
             out: Vec::new(),
-            seen: HashMap::new(),
+            seen: HashMap::default(),
             paren_follows: false,
             capped: false,
             include_edit: None,
@@ -386,7 +386,7 @@ pub fn completion(s: &Server, params: &Value) -> Option<Value> {
         r: &r,
         prefix: prefix.to_string(),
         out: Vec::new(),
-        seen: HashMap::new(),
+        seen: HashMap::default(),
         paren_follows,
         capped: false,
         include_edit: None,
@@ -554,7 +554,7 @@ fn scope_items(items: &mut Items, r: &R, qual: &str, loc: &Loc) {
             .and_then(|d| match d.kind() {
                 Kind::NamespaceAlias => r.namespace(&d.decl().ty, &d.loc()),
                 Kind::Typedef | Kind::Alias => {
-                    let t = r.canon(&Ty::parse(&d.decl().ty), &d.loc(), &Map::new());
+                    let t = r.canon(&Ty::parse(&d.decl().ty), &d.loc(), &Map::default());
                     Some(t.name.trim_start_matches("::").to_string())
                 }
                 _ => Some(d.full_name()),
@@ -563,7 +563,7 @@ fn scope_items(items: &mut Items, r: &R, qual: &str, loc: &Loc) {
     let Some(full) = full.or_else(|| Some(qual_trim.to_string())) else {
         return;
     };
-    let mut seen_full = HashSet::new();
+    let mut seen_full = HashSet::default();
     let mut stack = vec![full.clone()];
     let mut depth = 0u8;
     while let Some(c) = stack.pop() {
@@ -584,7 +584,7 @@ fn scope_items(items: &mut Items, r: &R, qual: &str, loc: &Loc) {
             {
                 continue;
             }
-            items.push_decl(&d, 1 + depth.min(3), &Map::new(), None);
+            items.push_decl(&d, 1 + depth.min(3), &Map::default(), None);
         }
         // Base class members for `Derived::`.
         for b in r.bases(&c) {
@@ -594,13 +594,13 @@ fn scope_items(items: &mut Items, r: &R, qual: &str, loc: &Loc) {
     }
     // `std::` also offers the C library.
     if full == "std" && items.prefix.len() >= 2 {
-        let entries: Vec<Entry> = items.s.ix.members.get("").cloned().unwrap_or_default();
+        let entries: Vec<Entry> = items.s.ix.members_of("").copied().collect();
         for e in entries {
             if items.s.ix.slot(e.doc).is_some_and(|s| s.builtin.is_some())
                 && let Some(d) = r.d(e)
                 && d.kind() != Kind::Macro
             {
-                items.push_decl(&d, 3, &Map::new(), None);
+                items.push_decl(&d, 3, &Map::default(), None);
             }
         }
     }
@@ -628,7 +628,7 @@ fn scope_chain_items(items: &mut Items, r: &R, id: u32, doc: &Rc<Doc>, loc: &Loc
                     id,
                     idx: di,
                 };
-                items.push_decl(&dd, 0, &Map::new(), None);
+                items.push_decl(&dd, 0, &Map::default(), None);
             }
         }
         match sc.kind {
@@ -668,7 +668,7 @@ fn scope_chain_items(items: &mut Items, r: &R, id: u32, doc: &Rc<Doc>, loc: &Loc
             items.push_decl(&d, 1 + depth.min(2), &map, None);
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     namespaces.retain(|n| seen.insert(n.clone()));
     for ns in namespaces {
         let entries: Vec<Entry> = items
@@ -692,7 +692,7 @@ fn scope_chain_items(items: &mut Items, r: &R, id: u32, doc: &Rc<Doc>, loc: &Loc
                 continue;
             }
             let tier = if e.doc == id { 2 } else { 3 };
-            items.push_decl(&d, tier, &Map::new(), None);
+            items.push_decl(&d, tier, &Map::default(), None);
         }
     }
     add_macros(items, id);
@@ -718,7 +718,7 @@ fn add_macros(items: &mut Items, id: u32) {
                 id: did,
                 idx: i,
             };
-            items.push_decl(&d, 4, &Map::new(), None);
+            items.push_decl(&d, 4, &Map::default(), None);
         }
     }
     let _ = r;
@@ -733,10 +733,9 @@ fn unincluded_items(items: &mut Items, r: &R, id: u32, doc: &Rc<Doc>) {
     let names: Vec<(Box<str>, Vec<Entry>)> = items
         .s
         .ix
-        .names
-        .iter()
+        .all_names()
         .filter(|(n, _)| n.len() >= prefix.len() && n[..prefix.len()].eq_ignore_ascii_case(&prefix))
-        .map(|(n, v)| (n.clone(), v.clone()))
+        .map(|(n, v)| (n.into(), v.copied().collect()))
         .take(400)
         .collect();
     for (_, entries) in names {
@@ -758,7 +757,7 @@ fn unincluded_items(items: &mut Items, r: &R, id: u32, doc: &Rc<Doc>) {
             };
             let edit = crate::check::include_edit(doc, &header);
             let before = items.out.len();
-            items.push_decl(&d, 7, &Map::new(), Some(json!([edit])));
+            items.push_decl(&d, 7, &Map::default(), Some(json!([edit])));
             if items.out.len() > before {
                 let item = &mut items.out.last_mut().unwrap().2;
                 let label = if c == "std" {
@@ -820,7 +819,9 @@ fn include_completion(s: &Server, id: u32, doc: &Doc, off: u32, part: &str, afte
     if !angled {
         roots.push(cur.clone());
     }
-    roots.extend(s.ix.include_dirs.iter().cloned());
+    if let Some(slot) = s.ix.slot(id) {
+        roots.extend(s.ix.include_dirs(slot).iter().cloned());
+    }
     // Conventional include folders next to this file's ancestors.
     let mut d = cur.as_str();
     for _ in 0..4 {
@@ -838,8 +839,9 @@ fn include_completion(s: &Server, id: u32, doc: &Doc, off: u32, part: &str, afte
             paths.insert(name.to_string());
         }
     }
-    for (_, slot) in s.ix.workspace_docs() {
-        let name = slot.file_name();
+    let loaded = s.ix.workspace_docs().map(|(_, slot)| slot.key.as_str());
+    for key in loaded.chain(s.ix.headers.iter().map(String::as_str)) {
+        let name = key.rsplit('/').next().unwrap_or(key);
         let header = name.rsplit_once('.').is_none_or(|(_, e)| {
             matches!(
                 e,
@@ -850,8 +852,7 @@ fn include_completion(s: &Server, id: u32, doc: &Doc, off: u32, part: &str, afte
             continue;
         }
         for root in &roots {
-            if let Some(rel) = slot
-                .key
+            if let Some(rel) = key
                 .strip_prefix(root.as_str())
                 .and_then(|r| r.strip_prefix('/'))
                 && rel.split('/').count() <= 4
@@ -861,7 +862,7 @@ fn include_completion(s: &Server, id: u32, doc: &Doc, off: u32, part: &str, afte
         }
     }
     let mut items = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let lower_dir = dir_part.to_ascii_lowercase();
     for p in paths {
         if !p.to_ascii_lowercase().starts_with(&lower_dir) {
@@ -969,7 +970,7 @@ pub fn signature_help(s: &Server, params: &Value) -> Option<Value> {
         return None;
     }
     let mut found = s.resolve(&r, id, &doc, callee);
-    let mut map = Map::new();
+    let mut map = Map::default();
     // Object member call: instantiate with the object's binding.
     if ci > 0 && matches!(doc.toks[ci - 1].text(&doc.text), "." | "->") {
         let start = expr_start(&doc, ci - 1);
@@ -1001,7 +1002,7 @@ pub fn signature_help(s: &Server, params: &Value) -> Option<Value> {
         && let Some(d) = found.first()
     {
         if d.kind().is_record() || matches!(d.kind(), Kind::Typedef | Kind::Alias) {
-            let t = r.canon(&Ty::named(&d.full_name()), &d.loc(), &Map::new());
+            let t = r.canon(&Ty::named(&d.full_name()), &d.loc(), &Map::default());
             if let Some((rec, m)) = r.record_of(&t) {
                 funcs = r
                     .in_container(&rec.full_name(), rec.name())
@@ -1011,7 +1012,7 @@ pub fn signature_help(s: &Server, params: &Value) -> Option<Value> {
                 map = m;
             }
         } else if d.kind().is_value() {
-            let t = r.type_of(d, &Map::new());
+            let t = r.type_of(d, &Map::default());
             let (ms, m) = r.members_named(&t.value_type(), "operator()");
             funcs = ms;
             map = m;
@@ -1022,7 +1023,7 @@ pub fn signature_help(s: &Server, params: &Value) -> Option<Value> {
     if funcs.is_empty() {
         return None;
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     funcs.retain(|f| seen.insert(crate::features::normalize_sig(&f.decl().sig)));
     let active_sig = funcs
         .iter()

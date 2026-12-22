@@ -1,11 +1,11 @@
 //! Name lookup and a small type evaluator over the index. Resolved
 //! ("canonical") type names are fully qualified with a leading `::`.
+use crate::fast::{HashMap, HashSet};
 use crate::index::{Entry, Index};
 use crate::lex::{self, K, Tok};
 use crate::parse::{Decl, Doc, Kind, NONE, SK, flag};
 use crate::types::{Ty, template_params};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub type Map = HashMap<String, Ty>;
@@ -72,7 +72,7 @@ pub struct R<'a> {
     /// Using-directives by (document, scope, index): the namespace they
     /// name, or None while it is being resolved. A directive's own lookup
     /// must not consult it again.
-    usings: std::cell::RefCell<std::collections::HashMap<(u32, u32, usize), Option<String>>>,
+    usings: std::cell::RefCell<HashMap<(u32, u32, usize), Option<String>>>,
 }
 
 const MAX_DEPTH: u32 = 40;
@@ -251,7 +251,6 @@ impl<'a> R<'a> {
         let out: Vec<D> = self
             .ix
             .entries(name)
-            .iter()
             .filter(|e| self.ix.container(**e) == Some(""))
             .filter_map(|&e| self.d(e))
             .collect();
@@ -368,7 +367,7 @@ impl<'a> R<'a> {
         match d.kind() {
             Kind::NamespaceAlias => self.namespace(&d.decl().ty, &d.loc()),
             Kind::Typedef | Kind::Alias => {
-                let t = self.canon(&Ty::parse(&d.decl().ty), &d.loc(), &Map::new());
+                let t = self.canon(&Ty::parse(&d.decl().ty), &d.loc(), &Map::default());
                 t.name.strip_prefix("::").map(str::to_string)
             }
             _ => Some(d.full_name()),
@@ -377,7 +376,7 @@ impl<'a> R<'a> {
 
     /// Members named `name` of a class or namespace, including base classes.
     pub fn member_lookup(&self, full: &str, name: &str) -> Vec<D> {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         self.member_lookup_in(full, name, &mut seen)
     }
 
@@ -430,7 +429,7 @@ impl<'a> R<'a> {
         let Some(rec) = self.record(full) else {
             return Vec::new();
         };
-        self.bases_of(&rec, &Map::new())
+        self.bases_of(&rec, &Map::default())
     }
 
     pub fn bases_of(&self, rec: &D, map: &Map) -> Vec<Ty> {
@@ -462,7 +461,7 @@ impl<'a> R<'a> {
 
     /// Template parameter binding for a record used with `args`.
     pub fn binding(&self, rec: &D, args: &[Ty]) -> Map {
-        let mut map = Map::new();
+        let mut map = Map::default();
         let d = rec.decl();
         if d.tparams.is_empty() {
             return map;
@@ -510,7 +509,7 @@ impl<'a> R<'a> {
             t.args = t
                 .args
                 .iter()
-                .map(|a| self.canon(a, loc, &Map::new()))
+                .map(|a| self.canon(a, loc, &Map::default()))
                 .collect();
             return t;
         }
@@ -541,26 +540,26 @@ impl<'a> R<'a> {
             t.args = t
                 .args
                 .iter()
-                .map(|a| self.canon(a, loc, &Map::new()))
+                .map(|a| self.canon(a, loc, &Map::default()))
                 .collect();
             return t;
         };
         let args: Vec<Ty> = t
             .args
             .iter()
-            .map(|a| self.canon(a, loc, &Map::new()))
+            .map(|a| self.canon(a, loc, &Map::default()))
             .collect();
         match d.kind() {
             Kind::Typedef | Kind::Alias => {
                 // Members of a class template see the qualifier's binding.
-                let mut m = Map::new();
+                let mut m = Map::default();
                 if !t.qargs.is_empty() {
                     let c = d.container();
                     if let Some(rec) = self.record(&c) {
                         let qargs: Vec<Ty> = t
                             .qargs
                             .iter()
-                            .map(|a| self.canon(a, loc, &Map::new()))
+                            .map(|a| self.canon(a, loc, &Map::default()))
                             .collect();
                         m = self.binding(&rec, &qargs);
                     }
@@ -597,7 +596,7 @@ impl<'a> R<'a> {
                 if target.name == t.name {
                     return t;
                 }
-                self.canon(&target, &d.loc(), &Map::new())
+                self.canon(&target, &d.loc(), &Map::default())
             }
             _ => Ty {
                 name: format!("::{}", d.full_name()),
@@ -717,10 +716,7 @@ impl<'a> R<'a> {
         let full = rec.full_name();
         let fields: Vec<D> = self
             .ix
-            .members
-            .get(full.as_str())
-            .into_iter()
-            .flatten()
+            .members_of(full.as_str())
             .filter_map(|&e| self.d(e))
             .filter(|d| d.kind() == Kind::Field && !d.decl().has(flag::STATIC))
             .collect();
@@ -753,20 +749,20 @@ impl<'a> R<'a> {
     /// Members named `name` of a canonical class type, with the binding of
     /// the class that declares them.
     pub fn members_named(&self, t: &Ty, name: &str) -> (Vec<D>, Map) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         self.members_named_in(t, name, &mut seen)
     }
 
     fn members_named_in(&self, t: &Ty, name: &str, seen: &mut HashSet<String>) -> (Vec<D>, Map) {
         let Some(_g) = self.enter() else {
-            return (Vec::new(), Map::new());
+            return (Vec::new(), Map::default());
         };
         let Some((rec, map)) = self.record_of(t) else {
-            return (Vec::new(), Map::new());
+            return (Vec::new(), Map::default());
         };
         let full = rec.full_name();
         if !seen.insert(full.clone()) {
-            return (Vec::new(), Map::new());
+            return (Vec::new(), Map::default());
         }
         let own = self.in_container(&full, name);
         if !own.is_empty() {
@@ -778,15 +774,15 @@ impl<'a> R<'a> {
                 return r;
             }
         }
-        (Vec::new(), Map::new())
+        (Vec::new(), Map::default())
     }
 
     /// All members of a canonical class type, bases included. Derived
     /// declarations hide base ones of the same name.
     pub fn all_members(&self, t: &Ty) -> Vec<(D, Map, u8)> {
         let mut out: Vec<(D, Map, u8)> = Vec::new();
-        let mut names: HashSet<String> = HashSet::new();
-        let mut seen = HashSet::new();
+        let mut names: HashSet<String> = HashSet::default();
+        let mut seen = HashSet::default();
         self.all_members_in(t, 0, &mut out, &mut names, &mut seen);
         out
     }
@@ -809,14 +805,11 @@ impl<'a> R<'a> {
         }
         let mut here: Vec<D> = self
             .ix
-            .members
-            .get(full.as_str())
-            .into_iter()
-            .flatten()
+            .members_of(full.as_str())
             .filter_map(|&e| self.d(e))
             .collect();
         here.sort_by_key(|d| (d.id, d.decl().name.0));
-        let mut added = HashSet::new();
+        let mut added = HashSet::default();
         for d in here {
             let n = d.name().to_string();
             if names.contains(&n) && !added.contains(&n) {
@@ -1035,7 +1028,7 @@ impl<'e> Eval<'e, '_> {
                 let j = j.min(self.toks.len());
                 let text = &self.src
                     [self.toks[start].start as usize..self.toks[j.max(start + 1) - 1].end as usize];
-                let mut t = self.r.canon(&Ty::parse(text), self.loc, &Map::new());
+                let mut t = self.r.canon(&Ty::parse(text), self.loc, &Map::default());
                 t.ptr += 1;
                 self.i = j;
                 Some(V::Val(t))
@@ -1048,7 +1041,7 @@ impl<'e> Eval<'e, '_> {
                 let close = self.close_of(open);
                 let text = &self.src
                     [self.toks.get(open + 1)?.start as usize..self.toks.get(close)?.start as usize];
-                let t = self.r.canon(&Ty::parse(text), self.loc, &Map::new());
+                let t = self.r.canon(&Ty::parse(text), self.loc, &Map::default());
                 self.i = close + 1;
                 if self.at() == "(" {
                     self.i = self.close_of(self.i) + 1;
@@ -1105,7 +1098,7 @@ impl<'e> Eval<'e, '_> {
         if t.is_builtin() {
             return Some(t);
         }
-        let c = self.r.canon(&t, self.loc, &Map::new());
+        let c = self.r.canon(&t, self.loc, &Map::default());
         let first = t
             .name
             .trim_start_matches("::")
@@ -1257,7 +1250,7 @@ impl<'e> Eval<'e, '_> {
             text.map(|a| {
                 split_top(a, ',')
                     .into_iter()
-                    .map(|x| self.r.canon(&Ty::parse(&x), self.loc, &Map::new()))
+                    .map(|x| self.r.canon(&Ty::parse(&x), self.loc, &Map::default()))
                     .collect()
             })
             .unwrap_or_default()
@@ -1280,7 +1273,7 @@ impl<'e> Eval<'e, '_> {
                 .into_iter()
                 .filter(|d| d.kind().is_function())
                 .collect();
-            let mut map = Map::new();
+            let mut map = Map::default();
             if !qargs.is_empty()
                 && let Some(rec) = self.r.record(&funcs[0].container())
             {
@@ -1294,20 +1287,20 @@ impl<'e> Eval<'e, '_> {
             let mut t = Ty::named(&path);
             t.args = targs;
             t.qargs = qargs;
-            let c = self.r.canon(&t, self.loc, &Map::new());
+            let c = self.r.canon(&t, self.loc, &Map::default());
             return Some(V::Type(c));
         }
         if matches!(kind, Kind::Namespace | Kind::NamespaceAlias) {
             return Some(V::Ns(first.full_name()));
         }
-        let mut map = Map::new();
+        let mut map = Map::default();
         if kind == Kind::Field
             && let Some(c) = self.r.enclosing_class(self.loc)
             && let Some(rec) = self.r.record(&c)
         {
             // Inside the class: its own parameters stay as written.
             let _ = rec;
-            map = Map::new();
+            map = Map::default();
         }
         Some(V::Val(self.r.type_of(first, &map)))
     }
@@ -1413,7 +1406,7 @@ impl<'e> Eval<'e, '_> {
                         if close > self.i && close < self.toks.len() {
                             targs = split_top(self.inner_text(self.i, close), ',')
                                 .into_iter()
-                                .map(|x| self.r.canon(&Ty::parse(&x), self.loc, &Map::new()))
+                                .map(|x| self.r.canon(&Ty::parse(&x), self.loc, &Map::default()))
                                 .collect();
                             self.i = close + 1;
                         }

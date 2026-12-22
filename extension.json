@@ -1,7 +1,7 @@
 {
   "id": "vtcode.cpp",
   "name": "C/C++ Navigator",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "repository": "https://github.com/im-henri/vtcode-ext-c-cpp",
   "description": "A self-contained C and C++ language server: completion through templates and the standard library, navigation, references and rename, hierarchies, diagnostics with quick fixes, macro expansion, and class, call and include explorers. No clangd or compiler needed.",
   "apiVersion": "3",
@@ -10,7 +10,7 @@
     "language": "cpp",
     "filePatterns": ["*.c", "*.h", "*.cpp", "*.cc", "*.cxx", "*.c++", "*.hpp", "*.hh", "*.hxx", "*.h++", "*.inl", "*.ipp", "*.tpp", "*.tcc", "*.C", "*.H", "*.CPP", "*.HPP"],
     "workspaceFiles": true,
-    "sourceScope": { "fileListPatterns": ["*.f", "*.files"], "defaultScope": "workspace" },
+    "sourceScope": { "onDemand": true, "fileListPatterns": ["*.f", "*.files"], "defaultScope": "workspace" },
     "configFiles": [
       "compile_commands.json",
       "build/compile_commands.json",
@@ -32,7 +32,7 @@
   "sidebarViews": [
     { "id": "outline", "group": "Browse", "title": "Outline", "description": "Symbols in this file", "inspect": false },
     { "id": "includes", "group": "Browse", "title": "Includes", "description": "Headers and who includes this file", "inspect": false },
-    { "id": "files", "group": "Browse", "title": "Files", "description": "Indexed sources and settings", "sourceBrowser": true, "inspect": false },
+    { "id": "files", "group": "Browse", "title": "Files", "description": "Loaded sources and settings", "sourceBrowser": true, "inspect": false },
     { "id": "class", "group": "Symbols", "shareTrail": true, "title": "Class", "description": "Bases, members and derived classes" },
     { "id": "calls", "group": "Symbols", "shareTrail": true, "title": "Calls", "description": "Callers and callees" },
     { "id": "uses", "group": "Symbols", "shareTrail": true, "title": "Uses", "description": "Reads and writes by file" }

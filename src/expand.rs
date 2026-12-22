@@ -1,10 +1,11 @@
 //! Macro expansion for hover: object-like and function-like macros with
 //! stringizing, token pasting, `__VA_ARGS__` and hide sets.
+use crate::fast::HashMap;
 use crate::lex::{K, Tok};
 use crate::parse::Doc;
 use crate::resolve::R;
 use crate::server::Server;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -271,7 +272,7 @@ pub fn expand_at(s: &Server, id: u32, doc: &Rc<Doc>, tok: Tok) -> Option<String>
         s,
         r: s.r(),
         id,
-        defs: HashMap::new(),
+        defs: HashMap::default(),
         steps: 0,
     };
     let i = doc.tok_index(tok.start)?;

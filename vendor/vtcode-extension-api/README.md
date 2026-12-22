@@ -151,6 +151,35 @@ impl LanguageServer for Notes {
   `"defaultScope": "workspace"` to start from the whole workspace instead
   of the open file's folder, as C and C++ need for headers kept elsewhere;
   users can still narrow it to a folder or list.
+- A provider for large workspaces can index on demand: add
+  `"onDemand": true` to `sourceScope`. It then never receives a whole folder,
+  only the open documents, what they include directly and indirectly, and the
+  matching header or source of each. The host follows `#include` lines on the
+  machine that has the files, so a remote workspace needs one round trip for
+  a whole chain. The guest sees this in `initialize` as
+  `params.vtcode.onDemand` and gets:
+  - `vtcode/project {uri, settings}`: a project and the URIs of the settings
+    files that apply to it. Projects are found by build files such as
+    `Makefile`, `CMakeLists.txt` or `compile_commands.json`, then by folder
+    layout. A choice in the source picker takes precedence.
+  - `Update.project` and `Update.includes` with each source: where it belongs,
+    and what its include lines resolve to, each keyed with its opening `"` or
+    `<`. `vtcode/links {uri, project, includes}` sends the same for a source
+    whose text the guest already has.
+  - `compile_commands.json` reduced to its distinct sets of flags, as
+    `[{"directory", "arguments", "count"}]`.
+
+  When an answer needs more, return `language::needs(look, words)`, for
+  example `needs(Look::Definitions, &["parse_line".into()])`. The host searches
+  the text of the project's files for the words, sends the files that match,
+  calls `vtcode/searched {look, words, limited}` and repeats the request, at
+  most three times. `limited` means the search was cut off. After the last
+  try `params.vtcodeFinal` is true: answer with what is there.
+  `vtcode/searched {reset: true}` follows changes on disk: forget what was
+  searched. Do not ask for locals or for names whose definition is loaded.
+  Requests that follow the cursor search only once the cursor rests.
+- Return `{"vtcodeError": "message"}` from a request to refuse it with an
+  explanation, for example a rename that could not reach every use.
 - Set `"sourceBrowser": true` on the sidebar view that lists indexed files
   to give it a dedicated full-width Files row and native source pickers.
   The host includes `sourceBrowser: true` in its sidebar and inspect requests
@@ -173,10 +202,25 @@ impl LanguageServer for Notes {
 
 ### Extension views in the sidebar
 
-Declare one or more `sidebarViews` with unique IDs. Open **Extension Views**
-from the activity bar or **View: Show Extension Views** from the palette.
-Click a tab or press Tab to switch views. A title such as `HDL · Trace` uses
-`Trace` as its tab label. Type to filter, use arrows to select, press Enter to
+Declare one or more `sidebarViews` with unique IDs. Every extension with
+sidebar views gets its own activity bar button, sidebar title and
+**View: Show …** command. Views of different extensions never share a tab row,
+and each extension keeps its selected view, filter, pin and scroll position
+while another one is open.
+
+```json
+"sidebar": { "icon": "RTL", "title": "RTL Navigator" }
+```
+
+Both fields are optional. `icon` is a symbol or short text of at most three
+cells. Text is easier to tell apart when many extensions are installed.
+Without it VTCode shortens the extension's name: `RTL Navigator` becomes `RTL`
+and `C/C++ Navigator` becomes `C++`. `title` defaults to the extension's name.
+Older VTCode releases ignore `sidebar`. Users can right-click the activity bar
+to hide a button. Buttons that do not fit move to its **⌄** menu.
+
+Click a tab or press Tab to switch views. Keep view titles short and leave out
+the extension's name: the sidebar already shows it. Type to filter, use arrows to select, press Enter to
 jump or fold, and press Esc to clear or return to the editor. Click **Pin** or
 press Space with an empty filter to hold a language view while navigating.
 Unpin to resume updates. Switching tabs clears the pin unless both views
@@ -188,7 +232,7 @@ The primary row remembers the last selected view in each group. Hover a
 tab to preview its description. Click the description or type to filter.
 In grouped views each search word can match the section, label or detail.
 Clearing a search restores the selection and scroll position.
-Ungrouped manifests retain the single tab row when no groups are present.
+Without groups all views share a single tab row.
 
 ```json
 "sidebarViews": [

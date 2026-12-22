@@ -28,6 +28,7 @@ impl T {
                 version: None,
                 range: None,
                 config: false,
+                ..Default::default()
             },
             text,
         );
@@ -42,6 +43,7 @@ impl T {
                 version: Some(1),
                 range: None,
                 config: false,
+                ..Default::default()
             },
             text,
         );
@@ -745,6 +747,7 @@ fn incremental_edits_are_applied_lazily() {
             version: Some(2),
             range: Some([4, 9]),
             config: false,
+            ..Default::default()
         },
         "gamma",
     );
@@ -754,6 +757,7 @@ fn incremental_edits_are_applied_lazily() {
             version: Some(3),
             range: Some([26, 31]),
             config: false,
+            ..Default::default()
         },
         "gamma",
     );
@@ -957,4 +961,153 @@ fn lookups_in_large_scopes_find_the_innermost_declaration() {
     // The local in main shadows the global; other() sees the global.
     assert_eq!(lines(t.def_line("big.cpp", "  return |g3;\n}")), [41]);
     assert_eq!(lines(t.def_line("big.cpp", "{ return |g3; }")), [3]);
+}
+
+/// The host's side of an on-demand index: it sends the files a search finds.
+#[test]
+fn on_demand_answers_ask_for_the_files_they_need() {
+    let mut t = T::new();
+    t.req("initialize", json!({"vtcode": {"onDemand": true}}));
+    let place =
+        |t: &mut T, name: &str, project: &str, includes: &[(&str, &str)], open, text: &str| {
+            let includes = includes
+                .iter()
+                .map(|(a, b)| (a.to_string(), T::uri(b)))
+                .collect();
+            t.texts.insert(T::uri(name), text.to_string());
+            t.s.update(
+                Update {
+                    uri: T::uri(name),
+                    version: open,
+                    project: Some(T::uri(project)),
+                    includes,
+                    ..Default::default()
+                },
+                text,
+            );
+        };
+    let log = [("\"log.h", "lib/log.h")];
+    place(
+        &mut t,
+        "app/main.c",
+        "app",
+        &log,
+        Some(1),
+        "#include \"log.h\"\nstatic int own(void) { return 0; }\nint main(void) { int n = own(); return log_it(n) + gone(); }\n",
+    );
+    place(
+        &mut t,
+        "lib/log.h",
+        "lib",
+        &[],
+        None,
+        "int log_it(int level);\n",
+    );
+    // Another program with functions of the same names.
+    place(
+        &mut t,
+        "other/x.c",
+        "other",
+        &[],
+        None,
+        "int log_it(int level) { return 9; }\nint gone(void) { return 1; }\n",
+    );
+    let needs = |look: &str, word: &str| json!({"vtcodeNeeds": {"look": look, "words": [word]}});
+    let searched = |t: &mut T, look: &str, word: &str| {
+        t.req("vtcode/searched", json!({"look": look, "words": [word]}));
+    };
+    // Nothing to look for: a local, and a function of this file.
+    assert_eq!(
+        t.def_line("app/main.c", "return log_it(|n)"),
+        [("main.c".to_string(), 2)]
+    );
+    assert_eq!(
+        t.def_line("app/main.c", "n = o|wn"),
+        [("main.c".to_string(), 1)]
+    );
+    let refs = t.at("textDocument/references", "app/main.c", "n = o|wn");
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    // Only declared here: where is it defined?
+    let ask = t.at("textDocument/definition", "app/main.c", "log|_it");
+    assert_eq!(ask, needs("definitions", "log_it"));
+    place(
+        &mut t,
+        "lib/log.c",
+        "lib",
+        &log,
+        None,
+        "#include \"log.h\"\nint log_it(int level) { return level; }\n",
+    );
+    searched(&mut t, "definitions", "log_it");
+    assert_eq!(
+        t.def_line("app/main.c", "log|_it"),
+        [("log.c".to_string(), 1)]
+    );
+    // Unknown here, and found nowhere: the search is not repeated.
+    let ask = t.at("textDocument/definition", "app/main.c", "go|ne");
+    assert_eq!(ask, needs("definitions", "gone"));
+    searched(&mut t, "definitions", "gone");
+    assert!(t.def_line("app/main.c", "go|ne").is_empty());
+    // A library function is used by programs this one does not know.
+    let ask = t.at("textDocument/references", "app/main.c", "log|_it");
+    assert_eq!(ask, needs("everywhere", "log_it"));
+    place(
+        &mut t,
+        "gui/gui.c",
+        "gui",
+        &log,
+        None,
+        "#include \"log.h\"\nint gui(void) { return log_it(3); }\n",
+    );
+    searched(&mut t, "everywhere", "log_it");
+    let refs = t.at("textDocument/references", "app/main.c", "log|_it");
+    let files: Vec<&str> = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap().rsplit('/').next().unwrap())
+        .collect();
+    assert!(
+        files.contains(&"gui.c") && files.contains(&"log.c"),
+        "{files:?}"
+    );
+    assert!(!files.contains(&"x.c"), "{files:?}");
+    // A cut-off search must not become half a rename.
+    t.req(
+        "vtcode/searched",
+        json!({"look": "everywhere", "words": ["log_it"], "limited": true}),
+    );
+    let mut rename = json!({"textDocument": {"uri": T::uri("app/main.c")},
+        "position": t.pos("app/main.c", "log|_it"), "newName": "log_all"});
+    assert_eq!(
+        t.req("textDocument/rename", rename.clone()),
+        needs("everywhere", "log_it")
+    );
+    rename["vtcodeFinal"] = json!(true);
+    assert!(t.req("textDocument/rename", rename.clone())["vtcodeError"].is_string());
+    searched(&mut t, "everywhere", "log_it");
+    let edits = t.req("textDocument/rename", rename);
+    assert_eq!(edits["changes"].as_object().unwrap().len(), 4);
+    // Files changed: old searches prove nothing.
+    t.req("vtcode/searched", json!({"reset": true}));
+    let ask = t.at("textDocument/definition", "app/main.c", "go|ne");
+    assert_eq!(ask, needs("definitions", "gone"));
+}
+
+#[test]
+fn editing_an_include_line_changes_what_is_visible() {
+    let mut t = T::new();
+    t.file("a.h", "int from_a;\n").file("b.h", "int from_b;\n");
+    t.open("m.c", "#include \"a.h\"\nint x;\n");
+    t.s.flush();
+    assert_eq!(t.s.ix.includes(t.s.ix.id(&T::uri("m.c")).unwrap()).len(), 1);
+    t.open("m.c", "#include \"b.h\"\n#include \"a.h\"\nint x;\n");
+    t.s.flush();
+    let id = |t: &T, name: &str| t.s.ix.id(&T::uri(name)).unwrap();
+    let m = id(&t, "m.c");
+    assert_eq!(
+        *t.s.ix.includes(m),
+        [Some(id(&t, "b.h")), Some(id(&t, "a.h"))]
+    );
+    assert!(t.s.ix.closure(m).contains(&id(&t, "b.h")));
 }

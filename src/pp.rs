@@ -1,8 +1,9 @@
 //! Preprocessor structure without full expansion: includes, macros and
 //! conditional groups. Conditions are evaluated three-valued so that only
 //! provably dead code is dimmed. Unknown branches stay visible.
+use crate::fast::HashMap;
 use crate::lex::{Directive, K, Lexed, Tok};
-use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Live {
@@ -74,9 +75,9 @@ pub struct Pre {
 pub struct Env {
     pub cpp: bool,
     /// Command-line defines: name -> value. `None` value means `-U`.
-    pub defines: HashMap<String, Option<String>>,
+    pub defines: Rc<HashMap<String, Option<String>>>,
     /// Macros defined elsewhere whose bodies close and open braces.
-    pub brace_macros: HashMap<String, (u8, u8)>,
+    pub brace_macros: Rc<HashMap<Box<str>, (u8, u8)>>,
 }
 
 pub fn directive_name<'a>(src: &'a str, pp: &[Tok], d: &Directive) -> &'a str {
@@ -532,7 +533,7 @@ fn choose_alternatives(src: &str, toks: &[Tok], groups: &mut [Group]) {
 pub fn analyze(src: &str, lexed: &Lexed, env: &Env) -> Pre {
     let mut pre = Pre::default();
     let pp = &lexed.pp;
-    let mut file: HashMap<&str, Defined> = HashMap::new();
+    let mut file: HashMap<&str, Defined> = HashMap::default();
     let mut names: Vec<&str> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
     let mut live = Live::Active;

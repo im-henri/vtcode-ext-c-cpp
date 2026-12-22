@@ -2,11 +2,11 @@
 //! declaration, include resolution and caches. Declarations are identified by
 //! `(document, name offset)` so outline and full parses of the same text agree.
 use crate::config::{Config, normalize};
+use crate::fast::{HashMap, HashSet};
 use crate::parse::{Decl, Doc, Kind, flag, is_cpp_path};
 use crate::pp::Env;
 use percent_encoding::percent_decode_str;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -25,6 +25,21 @@ pub struct Slot {
     /// Container for each declaration index; None for locals.
     pub conts: Vec<Option<Box<str>>>,
     pub rev: u64,
+    /// Index into `Index::projects`.
+    pub project: u32,
+}
+
+/// Sources built together. The host names the project of each source it
+/// sends; without that everything is in one unnamed project.
+#[derive(Default)]
+pub struct Project {
+    pub uri: String,
+    /// Settings files that apply here.
+    settings: Vec<String>,
+    pub include_dirs: Vec<String>,
+    env: Rc<Env>,
+    pub cpp_sources: usize,
+    pub c_sources: usize,
 }
 
 impl Slot {
@@ -69,19 +84,31 @@ pub struct Index {
     pub members: HashMap<Box<str>, Vec<Entry>>,
     /// Bumped when the set of documents changes.
     pub files_rev: u64,
+    /// Changes to the include lines of loaded files.
+    lines_rev: u64,
     /// Bumped on every change.
     pub rev: u64,
     pub config: Config,
-    pub env: Env,
-    pub include_dirs: Vec<String>,
-    pub cpp_sources: usize,
-    pub c_sources: usize,
+    /// The first one holds sources without a named project.
+    pub projects: Vec<Project>,
+    /// What the host resolved a document's includes to: spelling with its
+    /// opening quote or bracket, and target URI.
+    links: HashMap<String, HashMap<String, String>>,
+    /// The project of each named source, also before it is loaded.
+    placed: HashMap<String, u32>,
+    /// Projects the current request may see: None is all of them.
+    view: RefCell<Option<Rc<Vec<bool>>>>,
+    views: RefCell<HashMap<u32, (u64, Rc<Vec<bool>>)>>,
+    /// Header paths the host listed for include completion.
+    pub headers: Vec<String>,
     inc_cache: RefCell<HashMap<u32, (u64, Rc<Vec<Option<u32>>>)>>,
     closure_cache: RefCell<Vec<(u32, u64, Rc<HashSet<u32>>)>>,
     full_cache: RefCell<Vec<(u32, u64, Rc<Doc>)>>,
     includers_cache: RefCell<Option<(u64, Rc<HashMap<u32, Vec<u32>>>)>>,
     /// Macros whose bodies close or open braces, by defining document.
     brace: HashMap<Box<str>, Vec<(u32, (u8, u8))>>,
+    /// By project, until a macro with braces comes or goes.
+    brace_cache: RefCell<HashMap<u32, Rc<HashMap<Box<str>, (u8, u8)>>>>,
     /// Bytes parsed on demand in the current request.
     pub budget: std::cell::Cell<usize>,
 }
@@ -92,24 +119,28 @@ impl Default for Index {
     fn default() -> Self {
         let mut ix = Index {
             slots: Vec::new(),
-            by_uri: HashMap::new(),
-            by_key: HashMap::new(),
-            by_file: HashMap::new(),
-            builtin: HashMap::new(),
-            names: HashMap::new(),
-            members: HashMap::new(),
+            by_uri: HashMap::default(),
+            by_key: HashMap::default(),
+            by_file: HashMap::default(),
+            builtin: HashMap::default(),
+            names: HashMap::default(),
+            members: HashMap::default(),
             files_rev: 0,
+            lines_rev: 0,
             rev: 0,
             config: Config::default(),
-            env: Env::default(),
-            include_dirs: Vec::new(),
-            cpp_sources: 0,
-            c_sources: 0,
+            brace_cache: Default::default(),
+            projects: vec![Project::default()],
+            links: HashMap::default(),
+            placed: HashMap::default(),
+            view: Default::default(),
+            views: Default::default(),
+            headers: Vec::new(),
             inc_cache: Default::default(),
             closure_cache: Default::default(),
             full_cache: Default::default(),
             includers_cache: Default::default(),
-            brace: HashMap::new(),
+            brace: HashMap::default(),
             budget: Default::default(),
         };
         ix.load_builtins();
@@ -163,14 +194,185 @@ impl Index {
     pub fn dialect_cpp(&self, uri: &str, text: &str) -> bool {
         match is_cpp_path(uri) {
             Some(c) => c,
-            None => cpp_markers(text) || self.cpp_sources > 0 || self.c_sources == 0,
+            None => {
+                let project = &self.projects[self.project_of(uri) as usize];
+                cpp_markers(text) || project.cpp_sources > 0 || project.c_sources == 0
+            }
         }
     }
 
-    fn env_for(&self) -> Env {
-        let mut env = self.env.clone();
-        env.brace_macros.clear();
+    fn env_for(&self, project: u32) -> Env {
+        let mut env = (*self.projects[project as usize].env).clone();
+        env.brace_macros = self.brace_macros_for(project);
         env
+    }
+
+    // ── Projects ───────────────────────────────────────────────────────
+
+    fn project_of(&self, uri: &str) -> u32 {
+        self.placed.get(uri).copied().unwrap_or(0)
+    }
+
+    fn project_id(&mut self, uri: &str) -> u32 {
+        if let Some(i) = self.projects.iter().position(|p| p.uri == uri) {
+            return i as u32;
+        }
+        self.projects.push(Project {
+            uri: uri.to_string(),
+            ..Default::default()
+        });
+        self.projects.len() as u32 - 1
+    }
+
+    /// The settings files of a project, as the host found them.
+    pub fn set_project(&mut self, uri: &str, settings: Vec<String>) {
+        let id = self.project_id(uri);
+        self.projects[id as usize].settings = settings;
+        self.apply_config();
+    }
+
+    /// Include folders of the project a source belongs to.
+    pub fn include_dirs(&self, slot: &Slot) -> &[String] {
+        &self.projects[slot.project as usize].include_dirs
+    }
+
+    /// Note the project of a source and where its includes lead.
+    pub fn place(&mut self, uri: &str, project: &str, includes: &[(String, String)]) {
+        let id = self.project_id(project);
+        let before = self.placed.insert(uri.to_string(), id).unwrap_or(0);
+        let links: HashMap<String, String> = includes.iter().cloned().collect();
+        let doc = self.id(uri);
+        if doc.is_some() && (before != id || self.links.get(uri) != Some(&links)) {
+            self.files_rev += 1;
+            self.rev += 1;
+        }
+        self.links.insert(uri.to_string(), links);
+        let Some(doc) = doc.filter(|_| before != id) else {
+            return;
+        };
+        self.count_source(uri, before, false);
+        self.count_source(uri, id, true);
+        if let Some(slot) = self.slots[doc as usize].as_mut() {
+            slot.project = id;
+            self.brace_cache.borrow_mut().clear();
+            // Read again with the settings it is built with.
+            if slot.open
+                && self.projects[before as usize].env.defines
+                    != self.projects[id as usize].env.defines
+            {
+                let text = slot.doc.text.clone();
+                self.update(uri, Some(0), None, &text);
+            }
+        }
+    }
+
+    fn count_source(&mut self, uri: &str, project: u32, add: bool) {
+        let project = &mut self.projects[project as usize];
+        let count = match is_cpp_path(uri) {
+            Some(true)
+                if !matches!(
+                    uri.rsplit('.').next(),
+                    Some("hpp" | "hh" | "hxx" | "h++" | "inl" | "ipp" | "tpp" | "tcc")
+                ) =>
+            {
+                &mut project.cpp_sources
+            }
+            Some(false) => &mut project.c_sources,
+            _ => return,
+        };
+        *count = if add {
+            *count + 1
+        } else {
+            count.saturating_sub(1)
+        };
+    }
+
+    /// Show only names of the document's project and of projects connected
+    /// to it by includes. Unrelated programs often share names.
+    pub fn look_from(&self, uri: Option<&str>) {
+        let view = uri
+            .and_then(|uri| self.id(uri))
+            .and_then(|id| self.view_of(id));
+        *self.view.borrow_mut() = view;
+    }
+
+    /// Show also what is connected to these documents: a symbol of a library
+    /// is used by programs the one in front has nothing to do with.
+    pub fn look_also_from(&self, docs: impl Iterator<Item = u32>) {
+        for id in docs {
+            if self.slot(id).is_none_or(|s| s.builtin.is_some()) {
+                continue;
+            }
+            let Some(mut view) = self.view.borrow().as_deref().cloned() else {
+                return;
+            };
+            let more = self.view_of(id);
+            let Some(more) = more else {
+                *self.view.borrow_mut() = None;
+                return;
+            };
+            for (a, b) in view.iter_mut().zip(more.iter()) {
+                *a |= b;
+            }
+            *self.view.borrow_mut() = Some(Rc::new(view));
+        }
+    }
+
+    fn view_of(&self, id: u32) -> Option<Rc<Vec<bool>>> {
+        let project = self.slot(id).map_or(0, |s| s.project);
+        if self.projects.len() < 3 || project == 0 {
+            return None;
+        }
+        if let Some((rev, view)) = self.views.borrow().get(&project)
+            && *rev == self.edges_rev()
+        {
+            return Some(view.clone());
+        }
+        let mut edges: HashSet<(u32, u32)> = HashSet::default();
+        for (doc, slot) in self.slots.iter().enumerate() {
+            let Some(slot) = slot.as_ref().filter(|s| s.builtin.is_none()) else {
+                continue;
+            };
+            for target in self.includes(doc as u32).iter().flatten() {
+                let to = self.slot(*target).filter(|s| s.builtin.is_none());
+                if let Some(to) = to.filter(|t| t.project != slot.project) {
+                    edges.insert((slot.project, to.project));
+                }
+            }
+        }
+        let mut view = vec![false; self.projects.len()];
+        view[0] = true;
+        // What it includes from, and separately who includes from it: two
+        // programs that share a library stay apart.
+        for forward in [true, false] {
+            let mut stack = vec![project];
+            let mut seen = HashSet::default();
+            while let Some(p) = stack.pop() {
+                if seen.insert(p) {
+                    view[p as usize] = true;
+                    stack.extend(edges.iter().filter_map(|&(a, b)| match forward {
+                        true if a == p => Some(b),
+                        false if b == p => Some(a),
+                        _ => None,
+                    }));
+                }
+            }
+        }
+        let view = Rc::new(view);
+        let mut views = self.views.borrow_mut();
+        views.retain(|_, v| v.0 == self.edges_rev());
+        views.insert(project, (self.edges_rev(), view.clone()));
+        Some(view)
+    }
+
+    fn shown(&self) -> impl Fn(&Entry) -> bool + '_ {
+        let view = self.view.borrow().clone();
+        move |e| {
+            view.as_ref().is_none_or(|view| {
+                self.slot(e.doc)
+                    .is_some_and(|s| s.builtin.is_some() || view[s.project as usize])
+            })
+        }
     }
 
     fn insert_slot(
@@ -192,19 +394,9 @@ impl Index {
             let file = key.rsplit('/').next().unwrap_or(&key).to_string();
             self.by_file.entry(file).or_default().push(id);
             self.by_key.insert(key.clone(), id);
-            match is_cpp_path(&uri) {
-                Some(true)
-                    if !matches!(
-                        uri.rsplit('.').next(),
-                        Some("hpp" | "hh" | "hxx" | "h++" | "inl" | "ipp" | "tpp" | "tcc")
-                    ) =>
-                {
-                    self.cpp_sources += 1
-                }
-                Some(false) => self.c_sources += 1,
-                _ => {}
-            }
+            self.count_source(&uri, self.project_of(&uri), true);
         }
+        let project = self.project_of(&uri);
         self.by_uri.insert(uri.clone(), id);
         let mut slot = Slot {
             uri,
@@ -214,6 +406,7 @@ impl Index {
             builtin,
             conts: Vec::new(),
             rev: self.rev,
+            project,
         };
         Self::fill_conts(&mut slot);
         self.register(id, &slot);
@@ -245,6 +438,7 @@ impl Index {
                     .entry(name.into())
                     .or_default()
                     .push((id, effect));
+                self.brace_cache.borrow_mut().clear();
             }
         }
         for (i, d) in slot.doc.decls.iter().enumerate() {
@@ -270,6 +464,7 @@ impl Index {
             .map(|(n, _)| n.into())
             .collect();
         for n in macros {
+            self.brace_cache.borrow_mut().clear();
             if let Some(v) = self.brace.get_mut(&n) {
                 v.retain(|e| e.0 != id);
                 if v.is_empty() {
@@ -350,8 +545,7 @@ impl Index {
                 .and_then(|id| self.slot(id))
                 .is_some_and(|s| s.open && range.is_some());
         let cpp = self.dialect_cpp(uri, &source);
-        let mut env = self.env_for();
-        env.brace_macros = self.brace_macros_for(&source);
+        let env = self.env_for(self.project_of(uri));
         let doc = Rc::new(Doc::parse(source, cpp, &env, open));
         let doc = if open { doc } else { Rc::new(strip(doc)) };
         self.rev += 1;
@@ -360,6 +554,13 @@ impl Index {
                 self.unregister(id);
                 let rev = self.rev;
                 let mut slot = self.slots[id as usize].take().unwrap();
+                if slot.doc.pre.includes.len() != doc.pre.includes.len()
+                    || (slot.doc.pre.includes.iter().zip(&doc.pre.includes))
+                        .any(|(a, b)| a.path != b.path || a.angled != b.angled)
+                {
+                    self.lines_rev += 1;
+                    self.inc_cache.borrow_mut().remove(&id);
+                }
                 slot.doc = doc;
                 slot.open = open;
                 slot.rev = rev;
@@ -382,33 +583,35 @@ impl Index {
         let Some(id) = self.id(uri) else { return };
         self.unregister(id);
         self.by_uri.remove(uri);
+        self.links.remove(uri);
         if let Some(slot) = self.slots[id as usize].take() {
             self.by_key.remove(&slot.key);
             if let Some(v) = self.by_file.get_mut(slot.file_name()) {
                 v.retain(|&d| d != id);
             }
-            match is_cpp_path(uri) {
-                Some(true)
-                    if self.cpp_sources > 0
-                        && !matches!(
-                            uri.rsplit('.').next(),
-                            Some("hpp" | "hh" | "hxx" | "h++" | "inl" | "ipp" | "tpp" | "tcc")
-                        ) =>
-                {
-                    self.cpp_sources -= 1
-                }
-                Some(false) if self.c_sources > 0 => self.c_sources -= 1,
-                _ => {}
-            }
+            self.count_source(uri, slot.project, false);
         }
+        self.placed.remove(uri);
         self.files_rev += 1;
         self.rev += 1;
         self.full_cache.borrow_mut().retain(|e| e.0 != id);
     }
 
     fn apply_config(&mut self) {
-        self.include_dirs = self.config.include_dirs();
-        self.env.defines = self.config.defines();
+        let mut changed = Vec::new();
+        for project in &mut self.projects {
+            // Without named projects every settings file applies.
+            let only = (!project.uri.is_empty()).then_some(project.settings.as_slice());
+            project.include_dirs = self.config.include_dirs(only);
+            let defines = self.config.defines(only);
+            changed.push(defines != *project.env.defines);
+            if defines != *project.env.defines {
+                project.env = Rc::new(Env {
+                    defines: Rc::new(defines),
+                    ..Default::default()
+                });
+            }
+        }
         self.files_rev += 1;
         self.rev += 1;
         // Open documents are re-evaluated with the new defines.
@@ -416,7 +619,7 @@ impl Index {
             .slots
             .iter()
             .flatten()
-            .filter(|s| s.open)
+            .filter(|s| s.open && changed[s.project as usize])
             .map(|s| (s.uri.clone(), s.doc.text.clone()))
             .collect();
         for (uri, text) in open {
@@ -424,14 +627,23 @@ impl Index {
         }
     }
 
-    /// Workspace macros whose bodies close or open braces, used by name in
-    /// this text.
-    fn brace_macros_for(&self, text: &str) -> HashMap<String, (u8, u8)> {
-        self.brace
+    /// Macros whose bodies close or open braces, the project's own first.
+    fn brace_macros_for(&self, project: u32) -> Rc<HashMap<Box<str>, (u8, u8)>> {
+        if let Some(found) = self.brace_cache.borrow().get(&project) {
+            return found.clone();
+        }
+        let own = |e: &&(u32, (u8, u8))| self.slot(e.0).is_some_and(|s| s.project == project);
+        let found: HashMap<_, _> = self
+            .brace
             .iter()
-            .filter(|(name, _)| text.contains(&***name))
-            .filter_map(|(name, v)| Some((name.to_string(), v.first()?.1)))
-            .collect()
+            .filter_map(|(name, v)| {
+                let e = v.iter().find(own).or(v.first())?;
+                Some((name.clone(), e.1))
+            })
+            .collect();
+        let found = Rc::new(found);
+        self.brace_cache.borrow_mut().insert(project, found.clone());
+        found
     }
 
     /// A parse with function bodies, for documents indexed as outlines.
@@ -448,8 +660,7 @@ impl Index {
             return Some(doc);
         }
         self.budget.set(self.budget.get() + slot.doc.text.len());
-        let mut env = self.env_for();
-        env.brace_macros = self.brace_macros_for(&slot.doc.text);
+        let env = self.env_for(slot.project);
         let doc = Rc::new(Doc::parse(slot.doc.text.clone(), slot.doc.cpp, &env, true));
         cache.retain(|e| e.0 != id);
         cache.push((id, slot.rev, doc.clone()));
@@ -466,10 +677,13 @@ impl Index {
             .filter_map(|(i, s)| s.as_ref().filter(|s| s.open).map(|s| (i as u32, s)))
     }
 
+    /// Sources the current request may see.
     pub fn workspace_docs(&self) -> impl Iterator<Item = (u32, &Slot)> {
-        self.slots.iter().enumerate().filter_map(|(i, s)| {
+        let view = self.view.borrow().clone();
+        self.slots.iter().enumerate().filter_map(move |(i, s)| {
             s.as_ref()
                 .filter(|s| s.builtin.is_none())
+                .filter(|s| view.as_ref().is_none_or(|v| v[s.project as usize]))
                 .map(|s| (i as u32, s))
         })
     }
@@ -482,11 +696,19 @@ impl Index {
         if slot.builtin.is_some() {
             return self.builtin.get(rel.as_str()).copied();
         }
+        if let Some(target) = self
+            .links
+            .get(&slot.uri)
+            .and_then(|links| links.get(&format!("{}{rel}", if angled { '<' } else { '"' })))
+            && let Some(id) = self.id(target)
+        {
+            return Some(id);
+        }
         let dir = slot.dir();
         if !angled && let Some(&id) = self.by_key.get(&normalize(&format!("{dir}/{rel}"))) {
             return Some(id);
         }
-        for inc in &self.include_dirs {
+        for inc in &self.projects[slot.project as usize].include_dirs {
             if let Some(&id) = self.by_key.get(&normalize(&format!("{inc}/{rel}"))) {
                 return Some(id);
             }
@@ -523,7 +745,7 @@ impl Index {
         candidates
             .iter()
             .filter_map(|&id| {
-                let s = self.slot(id)?;
+                let s = self.slot(id).filter(|s| s.project == slot.project)?;
                 (s.key.to_ascii_lowercase().ends_with(&suffix) || s.key.eq_ignore_ascii_case(&rel))
                     .then(|| (affinity(&s.key, &slot.key), id))
             })
@@ -557,10 +779,15 @@ impl Index {
         v
     }
 
+    /// Changes when any include may lead elsewhere.
+    fn edges_rev(&self) -> u64 {
+        self.files_rev + self.lines_rev
+    }
+
     /// Documents reachable through includes, including `id` itself and,
     /// for a source file, its header's includes.
     pub fn closure(&self, id: u32) -> Rc<HashSet<u32>> {
-        let rev = self.files_rev;
+        let rev = self.edges_rev();
         if let Some(e) = self
             .closure_cache
             .borrow()
@@ -569,7 +796,7 @@ impl Index {
         {
             return e.2.clone();
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut stack = vec![id];
         if let Some(h) = self.counterpart(id) {
             stack.push(h);
@@ -597,18 +824,22 @@ impl Index {
     /// Reverse include edges for the current document set.
     pub fn includers(&self) -> Rc<HashMap<u32, Vec<u32>>> {
         if let Some((rev, m)) = &*self.includers_cache.borrow()
-            && *rev == self.files_rev
+            && *rev == self.edges_rev()
         {
             return m.clone();
         }
-        let mut map: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (id, _) in self.workspace_docs() {
+        let mut map: HashMap<u32, Vec<u32>> = HashMap::default();
+        for (id, slot) in self.slots.iter().enumerate() {
+            let id = id as u32;
+            if slot.as_ref().is_none_or(|s| s.builtin.is_some()) {
+                continue;
+            }
             for t in self.includes(id).iter().flatten() {
                 map.entry(*t).or_default().push(id);
             }
         }
         let m = Rc::new(map);
-        *self.includers_cache.borrow_mut() = Some((self.files_rev, m.clone()));
+        *self.includers_cache.borrow_mut() = Some((self.edges_rev(), m.clone()));
         m
     }
 
@@ -633,7 +864,9 @@ impl Index {
                     if cand == id {
                         continue;
                     }
-                    let Some(s) = self.slot(cand) else { continue };
+                    let Some(s) = self.slot(cand).filter(|s| s.project == slot.project) else {
+                        continue;
+                    };
                     let score = affinity(&s.key, &slot.key);
                     if best.is_none_or(|b| score > b.0) {
                         best = Some((score, cand));
@@ -644,8 +877,33 @@ impl Index {
         best.map(|b| b.1)
     }
 
-    pub fn entries(&self, name: &str) -> &[Entry] {
-        self.names.get(name).map_or(&[], |v| v.as_slice())
+    pub fn entries(&self, name: &str) -> impl Iterator<Item = &Entry> {
+        self.names
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(self.shown_ref())
+    }
+
+    /// Declarations in a class, namespace or, for `""`, at file level.
+    pub fn members_of(&self, container: &str) -> impl Iterator<Item = &Entry> {
+        self.members
+            .get(container)
+            .into_iter()
+            .flatten()
+            .filter(self.shown_ref())
+    }
+
+    /// Every name with its declarations.
+    pub fn all_names(&self) -> impl Iterator<Item = (&str, impl Iterator<Item = &Entry>)> {
+        self.names
+            .iter()
+            .map(|(name, v)| (&**name, v.iter().filter(self.shown_ref())))
+    }
+
+    fn shown_ref(&self) -> impl Fn(&&Entry) -> bool + '_ {
+        let shown = self.shown();
+        move |e| shown(e)
     }
 }
 

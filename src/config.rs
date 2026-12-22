@@ -1,8 +1,8 @@
 //! Build configuration from compile_commands.json, compile_flags.txt and
 //! VS Code's c_cpp_properties.json: include directories and defines.
+use crate::fast::HashMap;
 use crate::index::path_key;
 use serde_json::Value;
-use std::collections::HashMap;
 
 #[derive(Default, Clone, Debug)]
 pub struct Flags {
@@ -54,9 +54,14 @@ impl Config {
         self.files.remove(uri);
     }
 
-    pub fn include_dirs(&self) -> Vec<String> {
+    /// Include folders of all settings files, or of `only` those named.
+    pub fn include_dirs(&self, only: Option<&[String]>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        let mut keys: Vec<&String> = self.files.keys().collect();
+        let mut keys: Vec<&String> = self
+            .files
+            .keys()
+            .filter(|k| only.is_none_or(|only| only.contains(k)))
+            .collect();
         keys.sort();
         for k in keys {
             for d in &self.files[k].includes {
@@ -68,9 +73,12 @@ impl Config {
         out
     }
 
-    pub fn defines(&self) -> HashMap<String, Option<String>> {
-        let mut out = HashMap::new();
-        for f in self.files.values() {
+    pub fn defines(&self, only: Option<&[String]>) -> HashMap<String, Option<String>> {
+        let mut out = HashMap::default();
+        for (k, f) in &self.files {
+            if only.is_some_and(|only| !only.contains(k)) {
+                continue;
+            }
             for (k, v) in &f.defines {
                 out.insert(k.clone(), v.clone());
             }
@@ -227,8 +235,10 @@ fn compile_commands(text: &str) -> Flags {
         return Flags::default();
     };
     let mut merged = Flags::default();
-    let mut counts: HashMap<(String, Option<String>), usize> = HashMap::new();
-    let total = entries.len().max(1);
+    let mut counts: HashMap<(String, Option<String>), usize> = HashMap::default();
+    // The host sends each distinct set of flags once, with its count.
+    let count = |e: &Value| e["count"].as_u64().unwrap_or(1).max(1) as usize;
+    let total = entries.iter().map(count).sum::<usize>().max(1);
     for e in entries.iter().take(20_000) {
         let dir = e["directory"].as_str().unwrap_or("").replace('\\', "/");
         let args: Vec<String> = if let Some(a) = e["arguments"].as_array() {
@@ -245,7 +255,7 @@ fn compile_commands(text: &str) -> Flags {
             }
         }
         for d in f.defines {
-            *counts.entry(d).or_default() += 1;
+            *counts.entry(d).or_default() += count(e);
         }
         if merged.std.is_none() {
             merged.std = f.std;

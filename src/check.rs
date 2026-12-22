@@ -1,6 +1,7 @@
 //! Diagnostics (pulled by the host) and code actions. Semantic checks only
 //! report what is certain: a class must be fully known before a missing
 //! member is an error.
+use crate::fast::HashMap;
 use crate::lex::K;
 use crate::parse::{Doc, Kind, NONE, flag};
 use crate::resolve::{D, Loc, Map, R};
@@ -8,7 +9,6 @@ use crate::server::{Server, Target, expr_start};
 use crate::text::range_of;
 use crate::types::Ty;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct Diag {
@@ -164,8 +164,8 @@ fn has_macro_invocation(text: &str) -> bool {
 
 fn member_checks(s: &Server, r: &R, id: u32, doc: &Rc<Doc>) -> Vec<Diag> {
     let mut out = Vec::new();
-    let mut cache: HashMap<(String, u32), Option<Ty>> = HashMap::new();
-    let mut known: HashMap<String, bool> = HashMap::new();
+    let mut cache: HashMap<(String, u32), Option<Ty>> = HashMap::default();
+    let mut known: HashMap<String, bool> = HashMap::default();
     let text = &doc.text;
     let mut seen = 0u32;
     for (i, t) in doc.toks.iter().enumerate() {
@@ -434,7 +434,7 @@ pub fn include_spelling(s: &Server, from: u32, target: u32) -> Option<String> {
     if let Some(rel) = t.key.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
         return Some(format!("\"{rel}\""));
     }
-    for inc in &s.ix.include_dirs {
+    for inc in s.ix.include_dirs(f) {
         if let Some(rel) = t
             .key
             .strip_prefix(inc.as_str())
@@ -525,7 +525,6 @@ pub fn code_actions(s: &Server, params: &Value) -> Option<Value> {
         if syms.is_empty() {
             candidates =
                 s.ix.entries(name)
-                    .iter()
                     .filter_map(|e| r.d(*e))
                     .filter(|d| !closure.contains(&d.id))
                     .collect();
@@ -692,7 +691,7 @@ fn define_action(s: &Server, id: u32, d: &D) -> Option<Value> {
 fn define_all_action(s: &Server, r: &R, id: u32, rec: &D) -> Option<Value> {
     let full = rec.full_name();
     let mut missing = Vec::new();
-    for &e in s.ix.members.get(full.as_str())? {
+    for &e in s.ix.members_of(full.as_str()) {
         let Some(m) = r.d(e) else { continue };
         let decl = m.decl();
         if !m.kind().is_function()

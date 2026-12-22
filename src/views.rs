@@ -1,4 +1,5 @@
 //! Sidebar views: outline, class explorer, calls, uses and includes.
+use crate::fast::HashSet;
 use crate::features::{enclosing_function, find_references, signature};
 use crate::index::Entry;
 use crate::lex::K;
@@ -7,7 +8,7 @@ use crate::resolve::{D, Map, R};
 use crate::server::{Server, Target};
 use crate::types::Ty;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use vtcode_extension_api::language::Look;
 
 pub fn view(s: &Server, method: &str, params: &Value) -> Option<Value> {
     let view = params["view"].as_str().unwrap_or("outline");
@@ -258,7 +259,7 @@ fn includes(s: &Server, params: &Value) -> Vec<Value> {
     rows.push(json!({"kind": "info", "label": "Transitively includes", "detail": format!("{} workspace files", ws.saturating_sub(1))}));
     if let Some(summary) = s.ix.config.summary() {
         rows.push(json!({"kind": "info", "label": "Build configuration", "detail": summary}));
-        rows.push(json!({"kind": "info", "label": "Include paths", "detail": s.ix.include_dirs.len().to_string()}));
+        rows.push(json!({"kind": "info", "label": "Include paths", "detail": s.ix.slot(id).map_or(0, |sl| s.ix.include_dirs(sl).len()).to_string()}));
     } else {
         rows.push(json!({"kind": "info", "label": "Build configuration", "detail": "none (add compile_commands.json)"}));
     }
@@ -268,7 +269,7 @@ fn includes(s: &Server, params: &Value) -> Vec<Value> {
 // ── Class explorer ─────────────────────────────────────────────────────
 
 /// The class at the cursor: a class name, or the type of a value.
-fn class_at(s: &Server, r: &R, params: &Value) -> Option<D> {
+pub fn class_at(s: &Server, r: &R, params: &Value) -> Option<D> {
     let trail = trail_token(params);
     if let Some(tok) = trail.and_then(|t| t.strip_prefix("class:")) {
         return r.record(tok);
@@ -294,7 +295,7 @@ fn class_at(s: &Server, r: &R, params: &Value) -> Option<D> {
         {
             return Some(rec);
         }
-        let mut t = r.type_of(d, &Map::new());
+        let mut t = r.type_of(d, &Map::default());
         while t.ptr > 0 {
             t = t.deref().unwrap();
         }
@@ -339,7 +340,7 @@ fn class_view(s: &Server, params: &Value) -> Vec<Value> {
         rows.push(json!({"kind": "history", "label": "Back", "navigation": {"back": 1}}));
     }
     // Bases.
-    let bases = r.bases_of(&rec, &Map::new());
+    let bases = r.bases_of(&rec, &Map::default());
     if !bases.is_empty() {
         rows.push(section("Bases", bases.len().to_string()));
         for b in bases {
@@ -375,7 +376,7 @@ fn class_view(s: &Server, params: &Value) -> Vec<Value> {
         // One row per member: the declaration in the class, which carries
         // `virtual` and `override`, before an out-of-line definition.
         own.sort_by_key(|(d, _, _)| !d.decl().qual.is_empty());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         own.retain(|(d, _, _)| {
             seen.insert((
                 d.name().to_string(),
@@ -441,7 +442,7 @@ fn class_view(s: &Server, params: &Value) -> Vec<Value> {
 
 // ── Calls ──────────────────────────────────────────────────────────────
 
-fn function_at(s: &Server, r: &R, params: &Value) -> Option<D> {
+pub fn function_at(s: &Server, r: &R, params: &Value) -> Option<D> {
     if let Some(tok) = trail_token(params).and_then(|t| t.strip_prefix("fn:")) {
         return decode_entry(s, r, tok);
     }
@@ -529,7 +530,7 @@ fn calls_view(s: &Server, params: &Value) -> Vec<Value> {
         s,
         &f,
         Some(
-            signature(&r, &f, &Map::new())
+            signature(&r, &f, &Map::default())
                 .lines()
                 .last()
                 .unwrap_or("")
@@ -620,6 +621,26 @@ fn calls_view(s: &Server, params: &Value) -> Vec<Value> {
 
 // ── Uses ───────────────────────────────────────────────────────────────
 
+/// What the uses view is about: a class or function chosen in a view sharing
+/// this trail, or the name under the cursor.
+pub fn symbols_at(s: &Server, r: &R, params: &Value) -> Vec<D> {
+    let chosen = match trail_token(params) {
+        Some(t) if t.starts_with("class:") => r.record(&t["class:".len()..]),
+        Some(t) if t.starts_with("fn:") => decode_entry(s, r, &t["fn:".len()..]),
+        _ => None,
+    };
+    if let Some(d) = chosen {
+        return vec![d];
+    }
+    let Some((id, doc, off)) = s.at(params) else {
+        return Vec::new();
+    };
+    match s.target(id, &doc, off) {
+        Target::Syms(_, syms) => syms,
+        _ => Vec::new(),
+    }
+}
+
 fn uses_view(s: &Server, params: &Value) -> Vec<Value> {
     let r = s.r();
     // A class or function chosen in a view sharing this trail.
@@ -640,7 +661,7 @@ fn uses_view(s: &Server, params: &Value) -> Vec<Value> {
             };
             if syms.is_empty() {
                 return vec![
-                    json!({"kind": "info", "label": format!("'{}' is not declared in the indexed sources", tok.text(&doc.text))}),
+                    json!({"kind": "info", "label": format!("'{}' is not declared in the loaded sources", tok.text(&doc.text))}),
                 ];
             }
             (id, syms)
@@ -653,7 +674,7 @@ fn uses_view(s: &Server, params: &Value) -> Vec<Value> {
         s,
         d,
         Some(
-            signature(&r, d, &Map::new())
+            signature(&r, d, &Map::default())
                 .lines()
                 .last()
                 .unwrap_or("")
@@ -703,12 +724,23 @@ fn uses_view(s: &Server, params: &Value) -> Vec<Value> {
     }
     rows.push(json!({"kind": "info", "label": format!("{}{}", plural(refs.len(), "use"), if partial { "+" } else { "" }), "detail": format!("{} · {}", plural(writes, "write"), plural(files, "file"))}));
     rows.extend(body);
+    // Looking through every program that includes a library takes longer than
+    // a view at the cursor may.
+    let name = d.name().trim_start_matches('~').to_string();
+    if s.on_demand
+        && !matches!(crate::server::key_of(d), crate::server::Key::Local(..))
+        && !s.searched.contains_key(&(Look::Everywhere, name))
+    {
+        rows.push(
+            json!({"kind": "info", "label": "Other programs", "detail": "use Find References"}),
+        );
+    }
     rows
 }
 
 // ── Files ──────────────────────────────────────────────────────────────
 
-/// Indexed sources by folder, and the build settings in use.
+/// Loaded sources by folder, and the build settings in use.
 fn files_view(s: &Server) -> Vec<Value> {
     let mut rows = Vec::new();
     let mut folders: std::collections::BTreeMap<String, Vec<(String, String, usize, bool)>> =
@@ -724,15 +756,15 @@ fn files_view(s: &Server) -> Vec<Value> {
         ));
     }
     if folders.is_empty() {
-        return vec![json!({"kind": "info", "label": "No C or C++ sources indexed yet"})];
+        return vec![json!({"kind": "info", "label": "No C or C++ sources loaded yet"})];
     }
     match s.ix.config.summary() {
         Some(summary) => {
             rows.push(json!({"kind": "section", "label": "Build settings", "detail": summary}));
-            for dir in s.ix.include_dirs.iter().take(200) {
+            for dir in s.ix.config.include_dirs(None).iter().take(200) {
                 rows.push(json!({"label": dir, "kind": "module", "detail": "include path"}));
             }
-            let mut defines: Vec<String> = s.ix.config.defines().into_iter().map(|(k, v)| match v { Some(v) => format!("{k}={v}"), None => format!("-U{k}") }).collect();
+            let mut defines: Vec<String> = s.ix.config.defines(None).into_iter().map(|(k, v)| match v { Some(v) => format!("{k}={v}"), None => format!("-U{k}") }).collect();
             defines.sort();
             if !defines.is_empty() {
                 rows.push(json!({"kind": "section", "label": "Defines", "detail": defines.len().to_string(), "collapsed": defines.len() > 12}));

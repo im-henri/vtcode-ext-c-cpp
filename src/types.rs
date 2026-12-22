@@ -1,8 +1,8 @@
 //! Structured types parsed from declaration text. A type remembers where it
 //! was written so names resolve in the right scope.
+use crate::fast::HashMap;
 use crate::lex::{self, K, Tok};
 use crate::parse::is_type_keyword;
-use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Ty {
@@ -423,7 +423,7 @@ mod tests {
         let a = Ty::parse("std::array<int, 3>");
         assert!(a.args[1].value);
         assert_eq!(Ty::parse("typename T::value_type").name, "T::value_type");
-        let mut m = HashMap::new();
+        let mut m = HashMap::default();
         m.insert("T".to_string(), Ty::parse("Foo"));
         assert_eq!(Ty::parse("const T&").subst(&m).display(), "const Foo&");
         assert_eq!(
