@@ -3,7 +3,7 @@
 A C and C++ language server written from scratch in Rust and run by VTCode as
 a sandboxed Wasm extension. It needs no clangd, compiler or other external
 tool. VTCode API 3 runs the index in a background worker. Use it with VTCode
-newer than 0.24.0, which loads sources on demand. Older versions down to
+0.25.0 or newer, which loads sources on demand. Older versions down to
 0.22.0 also run it, but index the whole workspace.
 
 ## What it indexes
