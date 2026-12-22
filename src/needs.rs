@@ -13,16 +13,16 @@ pub fn needs(s: &Server, method: &str, params: &Value) -> Option<(Look, Vec<Stri
     let (look, words) = wanted(s, method, params)?;
     let words: Vec<String> = words
         .into_iter()
-        .filter(|word| !word.is_empty() && !searched(s, method, look, word))
+        .filter(|word| !word.is_empty() && !searched(s, look, word))
         .collect();
     (!words.is_empty()).then_some((look, words))
 }
 
-fn searched(s: &Server, method: &str, look: Look, word: &str) -> bool {
+fn searched(s: &Server, look: Look, word: &str) -> bool {
     let done = |look| s.searched.get(&(look, word.to_string())).copied();
     match look {
-        // A second try can finish: the host has the files in memory by now.
-        Look::Everywhere if method == "textDocument/rename" => done(look) == Some(false),
+        // Another search goes on where a cut-off one stopped.
+        Look::Everywhere => done(look) == Some(false),
         // Every use includes the definition.
         Look::Definitions => [look, Look::Uses, Look::Everywhere]
             .into_iter()

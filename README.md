@@ -18,8 +18,10 @@ projects costs no more than one:
   from, then the workspace. Only files that seem to define it are loaded.
 - **References**, **rename**, **implementations** and **callers** search for
   the name the same way, also in every program that includes the header it
-  comes from. If the search cannot cover everything, rename refuses instead
-  of changing half of the uses.
+  comes from. In a very large workspace a list can stop early, with a note
+  in the sources picker; asking again goes on from there. If the search
+  cannot cover everything, rename refuses instead of changing half of the
+  uses.
 - **Workspace symbols** search from three letters on.
 
 Each file belongs to the project whose build file (`Makefile`,
